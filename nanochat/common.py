@@ -231,10 +231,13 @@ def get_peak_flops(device_name: str) -> float:
     # Table order matters: more specific patterns first.
     _PEAK_FLOPS_TABLE = (
         # NVIDIA Blackwell
+        (["gb300"], 2.25e15),
+        (["b300"], 2.25e15),
         (["gb200"], 2.5e15),
         (["grace blackwell"], 2.5e15),
         (["b200"], 2.25e15),
         (["b100"], 1.8e15),
+        (["5090"], 209.5e12),
         # NVIDIA Hopper
         (["h200", "nvl"], 836e12),
         (["h200", "pcie"], 836e12),

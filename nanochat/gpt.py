@@ -51,6 +51,15 @@ class GPTConfig:
     num_experts_per_token: int = 0
     moe_intermediate_size: int = 0
     activation: str = "relu2" # of every expert's hidden units: "relu2" (relu squared) or "silu"
+    # Looped Attention Residuals (nanochat/loop_trunk.py)
+    loop_mode: str = ""             # "" (disabled) | infiloop_salpha_rot | infiloop_rot | infiloop_mh | infiloop_gated | cross_gated | infiloop_gs
+    loop_start: int = 1             # first Core layer index (Prelude is [0, loop_start))
+    loop_end: int = 11              # exclusive Core end index (Coda is [loop_end, n_layer))
+    loop_deq_grad: int = 1          # 1-step implicit diff: backprop only through terminal `loop_deq_grad` passes (0 = full BPTT)
+    loop_eval_r: int = 4            # default pass count R during periodic eval
+    loop_beta_init: float = 0.55    # initial pass-wise decay beta in (0, 1)
+    loop_decay_type: str = "dynamic"  # dynamic | static | none
+    loop_mh_logspace: bool = False  # optional log-spaced [0.30..0.96] head decay init for infiloop_mh ablation
 
 
 def norm(x):
@@ -243,6 +252,12 @@ class GPT(nn.Module):
             "h": h,
         })
         self.lm_head = Linear(config.n_embd, padded_vocab_size, bias=False)
+        if config.loop_mode:
+            assert config.attn_res, "--loop-mode requires --attn-res"
+            from nanochat.loop_trunk import LoopedAttnResTrunk
+            self.loop_trunk = LoopedAttnResTrunk(config)
+        else:
+            self.loop_trunk = None
         if not config.attn_res:
             # Per-layer learnable scalars (inspired by modded-nanogpt)
             # resid_lambdas: scales the residual stream at each layer (init 1.0 = neutral)
@@ -311,6 +326,8 @@ class GPT(nn.Module):
         n_layer = self.config.n_layer
         if self.config.attn_res:
             torch.nn.init.zeros_(self.transformer.h.pseudo_queries) # uniform mixtures at the start
+            if self.loop_trunk is not None:
+                self.loop_trunk.init_weights()
         else:
             # Per-layer resid init: stronger residual at early layers, weaker at deep layers
             for i in range(n_layer):
@@ -424,6 +441,32 @@ class GPT(nn.Module):
         num_flops_per_token = 6 * self.num_matmul_params() + attn_flops
         return num_flops_per_token
 
+    def estimate_step_flops(self, passes: int = 1, deq_grad: int = 0) -> int:
+        """Exact training FLOPs/token (fwd + bwd) for a looped step with given passes and truncation."""
+        if self.loop_trunk is None or passes == 1:
+            return self.estimate_flops()
+        c = self.config
+        h, q, t = c.n_head, c.n_embd // c.n_head, c.sequence_len
+
+        def _layer_fwd(i: int) -> int:
+            attn, mlp = self.transformer.h.blocks[2 * i], self.transformer.h.blocks[2 * i + 1]
+            mp = sum(m.weight.numel() for m in attn.modules() if isinstance(m, Linear))
+            mp += sum(m.weight.numel() for m in mlp.modules() if isinstance(m, Linear))
+            mp += c.num_experts_per_token * 2 * c.moe_intermediate_size * c.n_embd
+            w = self.window_sizes[i][0]
+            eff_t = t if w < 0 else min(w, t)
+            return 2 * mp + 4 * h * q * eff_t
+
+        s, e = c.loop_start, c.loop_end
+        pre_fwd = sum(_layer_fwd(i) for i in range(0, s))
+        core_fwd = sum(_layer_fwd(i) for i in range(s, e))
+        coda_fwd = sum(_layer_fwd(i) for i in range(e, c.n_layer))
+        head_fwd = 2 * (self.lm_head.weight.numel() + self.smear_gate.weight.numel())
+        bwd_r = min(passes, deq_grad) if (deq_grad > 0 and passes > 1) else passes
+        fwd_total = pre_fwd + passes * core_fwd + coda_fwd + head_fwd
+        bwd_total = 2 * (pre_fwd + bwd_r * core_fwd + coda_fwd + head_fwd)
+        return int(round(fwd_total + bwd_total))
+
     def num_matmul_params(self):
         """
         The number of parameters that participate in matmuls with the token stream,
@@ -526,10 +569,13 @@ class GPT(nn.Module):
     def scalar_params(self):
         """The small parameters outside the matrices and embeddings."""
         if self.config.attn_res:
-            return [self.transformer.h.pseudo_queries, self.smear_gate.weight, self.smear_lambda]
+            ps = [self.transformer.h.pseudo_queries, self.smear_gate.weight, self.smear_lambda]
+            if self.loop_trunk is not None:
+                ps += list(self.loop_trunk.parameters())
+            return ps
         return [self.resid_lambdas, self.x0_lambdas, self.smear_gate.weight, self.smear_lambda, self.backout_lambda]
 
-    def setup_optimizer(self, unembedding_lr=0.004, embedding_lr=0.2, matrix_lr=0.02, weight_decay=0.0, scalar_lr=0.5, attn_res_lr=1e-3):
+    def setup_optimizer(self, unembedding_lr=0.004, embedding_lr=0.2, matrix_lr=0.02, weight_decay=0.0, scalar_lr=0.5, attn_res_lr=1e-3, loop_lr=0.02):
         model_dim = self.config.n_embd
 
         # Separate out all parameters into groups
@@ -543,7 +589,8 @@ class GPT(nn.Module):
         x0_params = [] if attn_res else [self.x0_lambdas]
         smear_params = [self.smear_gate.weight, self.smear_lambda] + ([] if attn_res else [self.backout_lambda])
         attn_res_params = [self.transformer.h.pseudo_queries] if attn_res else []
-        assert sum(p.numel() > 0 for p in self.parameters()) == len(matrix_params) + len(embedding_params) + len(lm_head_params) + len(value_embeds_params) + len(resid_params) + len(x0_params) + len(smear_params) + len(attn_res_params)
+        loop_params = list(self.loop_trunk.parameters()) if self.loop_trunk is not None else []
+        assert sum(p.numel() > 0 for p in self.parameters()) == len(matrix_params) + len(embedding_params) + len(lm_head_params) + len(value_embeds_params) + len(resid_params) + len(x0_params) + len(smear_params) + len(attn_res_params) + len(loop_params)
 
         # Scale the LR for the AdamW parameters by ∝1/√dmodel (tuned for 768 dim model)
         dmodel_lr_scale = (model_dim / 768) ** -0.5
@@ -565,6 +612,8 @@ class GPT(nn.Module):
         param_groups.append(dict(kind='adamw', name='smear', params=smear_params, lr=0.2, betas=(0.8, 0.95), eps=1e-10, weight_decay=0.0))
         if attn_res: # pseudo-queries: Adam at attn_res_lr as given (no dmodel scaling), no weight decay
             param_groups.append(dict(kind='adamw', name='attn_res', params=attn_res_params, lr=attn_res_lr, betas=(0.8, 0.95), eps=1e-10, weight_decay=0.0))
+        if loop_params:
+            param_groups.append(dict(kind='adamw', name='loop', params=loop_params, lr=loop_lr, betas=(0.8, 0.95), eps=1e-10, weight_decay=0.0))
         # Muon groups (matrix params, grouped by shape for stacking; an expert stack (E, out, in) is E matrices)
         for shape in sorted({p.shape for p in matrix_params}):
             group_params = [p for p in matrix_params if p.shape == shape]
@@ -578,7 +627,7 @@ class GPT(nn.Module):
             group["initial_lr"] = group["lr"]
         return optimizer
 
-    def forward(self, idx, targets=None, kv_cache=None, loss_reduction='mean', logit_positions=None):
+    def forward(self, idx, targets=None, kv_cache=None, loss_reduction='mean', logit_positions=None, loop_passes=None, loop_deq_grad=None):
         # logit_positions: compute the logits (and the loss) only at these sequence positions, e.g. a slice or an index tensor.
         # The logits are B x T x vocab in fp32, so an eval that scores a few tokens per row can skip the rest. None = all.
         B, T = idx.size()
@@ -618,7 +667,12 @@ class GPT(nn.Module):
         # Forward the trunk of the Transformer
         if self.config.attn_res:
             ves = {int(i): ve(idx).to(x.dtype) for i, ve in self.value_embeds.items()}
-            x = self.transformer.h(x, ves, cos_sin, kv_cache) # (every sublayer reads a normed mixture; the output is normed)
+            if self.loop_trunk is not None:
+                passes = self.config.loop_eval_r if loop_passes is None else loop_passes
+                deq_g = self.config.loop_deq_grad if loop_deq_grad is None else loop_deq_grad
+                x = self.loop_trunk(self.transformer.h, x, ves, cos_sin, kv_cache, passes=passes, deq_grad=deq_g)
+            else:
+                x = self.transformer.h(x, ves, cos_sin, kv_cache) # (every sublayer reads a normed mixture; the output is normed)
         else:
             x0 = x  # save initial normalized embedding for x0 residual
             n_layer = self.config.n_layer

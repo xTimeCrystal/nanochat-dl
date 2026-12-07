@@ -58,7 +58,20 @@ parser.add_argument("--moe-intermediate-size", type=int, default=None, help="hid
 parser.add_argument("--shared-intermediate-size", type=int, default=None, help="hidden width of the shared part, which every token goes through")
 parser.add_argument("--window-pattern", type=str, default="SSSL", help="sliding window pattern tiled across layers: L=full, S=half context (e.g. 'SSL')")
 parser.add_argument("--attn-res", action="store_true", help="Attention Residuals: every sublayer reads a softmax-over-depth mixture of all earlier outputs instead of a residual stream")
-parser.add_argument("--value-embeds", action="store_true", help="value embeddings (ResFormer): a gated token embedding added to the values of alternating layers")
+parser.add_argument("--value-embeds", action=argparse.BooleanOptionalAction, default=False, help="value embeddings (ResFormer): a gated token embedding added to the values of alternating layers")
+# Looped Attention Residuals (InfiLoop)
+parser.add_argument("--loop-mode", type=str, default="", choices=["", "infiloop_salpha_rot", "infiloop_rot", "infiloop_mh", "infiloop_gated", "cross_gated", "infiloop_gs"], help="Looped AttnRes trunk mode (empty = disabled)")
+parser.add_argument("--loop-layers", type=str, default="", help="Core layer slice start:end (e.g. '1:5' for 6L 1:4:1, '1:8' for 9L 1:7:1)")
+parser.add_argument("--loop-passes", type=str, default="1:5:2", help="Colon-separated sampling weights for Core passes R=1,2,3,...")
+parser.add_argument("--loop-start-frac", type=float, default=0.0, help="Curriculum fraction of target FLOPs spent at R=1 before enabling looping")
+parser.add_argument("--loop-deq-grad", type=int, default=1, help="0 = full BPTT; k > 0 = 1-step/k-step implicit diff through terminal k passes")
+parser.add_argument("--loop-eval-r", type=int, default=4, help="Default test-time passes R for periodic eval & CORE")
+parser.add_argument("--loop-beta-init", type=float, default=0.55, help="Initial per-pass InfiLoop decay beta_0 in (0, 1)")
+parser.add_argument("--loop-decay-type", type=str, default="dynamic", choices=["dynamic", "static", "none"], help="InfiLoop decay gate type")
+parser.add_argument("--loop-mh-logspace", action="store_true", help="Log-spaced [0.30..0.96] per-head decay init for infiloop_mh ablation")
+parser.add_argument("--loop-lr", type=float, default=0.02, help="AdamW learning rate for loop trunk parameters")
+parser.add_argument("--fix-wd-horizon", action="store_true", help="scale WD by actual total_tokens instead of 12*scaling_params when --target-flops or --num-iterations is given")
+parser.add_argument("--seed", type=int, default=42, help="Random seed for weight initialization")
 # Training horizon (only one used, in order of precedence)
 parser.add_argument("--num-iterations", type=int, default=-1, help="explicit number of optimization steps (-1 = disable)")
 parser.add_argument("--target-flops", type=float, default=-1.0, help="calculate num_iterations to reach target_flops (-1 = disable)")
@@ -164,16 +177,30 @@ def build_model_meta(depth, dense=False):
         assert args.shared_intermediate_size == 2 * model_dim and args.moe_intermediate_size == model_dim // 4, (
             f"MoE shape: --shared-intermediate-size must be 2D = {2 * model_dim} (got {args.shared_intermediate_size}) "
             f"and --moe-intermediate-size D/4 = {model_dim // 4} (got {args.moe_intermediate_size})")
+    loop_cfg = {}
+    if args.loop_mode and not dense:
+        assert args.loop_layers and ":" in args.loop_layers, "--loop-mode requires --loop-layers=start:end"
+        ls, le = (int(v) for v in args.loop_layers.split(":"))
+        loop_cfg = dict(
+            loop_mode=args.loop_mode, loop_start=ls, loop_end=le,
+            loop_deq_grad=args.loop_deq_grad, loop_eval_r=args.loop_eval_r,
+            loop_beta_init=args.loop_beta_init, loop_decay_type=args.loop_decay_type,
+            loop_mh_logspace=args.loop_mh_logspace,
+        )
     config = GPTConfig(
         sequence_len=args.max_seq_len, vocab_size=vocab_size,
         n_layer=depth, n_head=num_heads, n_kv_head=num_heads, n_embd=model_dim,
-        window_pattern=args.window_pattern, value_embeds=args.value_embeds, attn_res=args.attn_res, **mlp,
+        window_pattern=args.window_pattern, value_embeds=args.value_embeds, attn_res=(args.attn_res and not dense),
+        **mlp, **loop_cfg,
     )
     with torch.device("meta"):
         model_meta = GPT(config)
     return model_meta
 
 # Build the model, move to device, init the weights
+torch.manual_seed(args.seed)
+if device_type == "cuda":
+    torch.cuda.manual_seed_all(args.seed)
 model = build_model_meta(args.depth) # 1) Build on meta device (only shapes/dtypes, no data)
 model_config = model.config
 model_config_kwargs = asdict(model_config)
@@ -274,6 +301,12 @@ def disable_fp8(model):
 # Compile the model
 
 orig_model = model # original, uncompiled model, for saving raw model state_dict and for inference/evaluation (because the shapes may change shape)
+if args.loop_mode:
+    torch._dynamo.config.cache_size_limit = max(torch._dynamo.config.cache_size_limit, 32)
+    if args.sample_every > 0:
+        print0("Disabling KV-cache text sampling for looped model (--sample-every=-1)")
+        args.sample_every = -1
+    orig_model.loop_trunk.compile_blocks(orig_model.transformer.h)
 model = torch.compile(model, dynamic=False) # the inputs to model will never change shape so dynamic=False is safe
 
 # -----------------------------------------------------------------------------
@@ -286,6 +319,25 @@ for key, value in param_counts.items():
     print0(f"{key:24s}: {value:,}")
 num_params = param_counts['total']
 num_flops_per_token = model.estimate_flops()
+
+# Deterministic weighted pass pool & exact 2-phase FLOP accounting for looped models
+loop_pass_pool = []
+if args.loop_mode:
+    import random as _rnd
+    _w = [int(v) for v in args.loop_passes.split(":")]
+    for idx_p, cnt in enumerate(_w, start=1):
+        loop_pass_pool.extend([idx_p] * cnt)
+    assert len(loop_pass_pool) > 0, f"Empty --loop-passes={args.loop_passes!r}"
+    _rnd.Random(42).shuffle(loop_pass_pool)
+    _f1 = orig_model.estimate_step_flops(passes=1, deq_grad=0)
+    _f_active = sum(orig_model.estimate_step_flops(passes=_p, deq_grad=args.loop_deq_grad) for _p in loop_pass_pool) / len(loop_pass_pool)
+    _frac1 = max(0.0, min(0.95, args.loop_start_frac))
+    # Weighted harmonic mean matches exact total_flops across curriculum phase 1 (R=1) + phase 2 (looped)
+    num_flops_per_token = int(round(1.0 / (_frac1 / _f1 + (1.0 - _frac1) / _f_active)))
+    print0(f"Looped pass pool ({args.loop_passes}, mean_R={sum(loop_pass_pool)/len(loop_pass_pool):.2f}, start_frac={_frac1:.2f}, deq={args.loop_deq_grad}): R1={_f1:.3e}, active={_f_active:.3e}, eff_flops/tok={num_flops_per_token:.3e}")
+else:
+    _f1 = _f_active = num_flops_per_token
+    _frac1 = 0.0
 print0(f"Estimated FLOPs per token: {num_flops_per_token:e}")
 
 # 1) Use scaling laws to determine the optimal training horizon in tokens
@@ -331,6 +383,15 @@ if batch_ratio != 1.0:
 # λ = λ_ref · √(B/B_ref) · (D_ref/D)
 # Note that these papers study AdamW, *not* Muon. We are blindly following AdamW theory for scaling hoping it ~works for Muon too.
 weight_decay_scaled = args.weight_decay * math.sqrt(total_batch_size / B_REF) * (D_REF / target_tokens)
+if args.fix_wd_horizon:
+    # Compute actual horizon before scaling weight decay so --target-flops / --num-iterations runs don't over-decay
+    if args.num_iterations > 0:
+        _actual_tokens = total_batch_size * args.num_iterations
+    elif args.target_flops > 0:
+        _actual_tokens = total_batch_size * round(args.target_flops / (num_flops_per_token * total_batch_size))
+    else:
+        _actual_tokens = target_tokens
+    weight_decay_scaled = args.weight_decay * math.sqrt(total_batch_size / B_REF) * (D_REF / max(_actual_tokens, 1))
 if weight_decay_scaled != args.weight_decay:
     print0(f"Scaling weight decay from {args.weight_decay:.6f} to {weight_decay_scaled:.6f} for depth {args.depth}")
 
@@ -341,6 +402,7 @@ optimizer = model.setup_optimizer(
     unembedding_lr=args.unembedding_lr * batch_lr_scale,
     embedding_lr=args.embedding_lr * batch_lr_scale,
     scalar_lr=args.scalar_lr * batch_lr_scale,
+    loop_lr=args.loop_lr,
     # Muon hyperparameters
     matrix_lr=args.matrix_lr * batch_lr_scale,
     weight_decay=weight_decay_scaled,
@@ -383,6 +445,16 @@ elif args.target_param_data_ratio > 0:
 else:
     raise ValueError("No training horizon specified")
 total_tokens = total_batch_size * num_iterations # the actual number of tokens we will train for
+loop_start_step = 0
+if loop_pass_pool and _frac1 > 0.0:
+    if args.target_flops > 0:
+        loop_start_step = round((_frac1 * args.target_flops) / (_f1 * total_batch_size))
+        _p2_steps = round(((1.0 - _frac1) * args.target_flops) / (_f_active * total_batch_size))
+        num_iterations = loop_start_step + _p2_steps
+        total_tokens = total_batch_size * num_iterations
+    else:
+        loop_start_step = round(_frac1 * num_iterations)
+    print0(f"Curriculum loop schedule: R=1 for steps 0..{loop_start_step-1}, looped for steps {loop_start_step}..{num_iterations} (total_flops={(loop_start_step*_f1 + (num_iterations-loop_start_step)*_f_active)*total_batch_size:.4e})")
 print0(f"Total number of training tokens: {total_tokens:,}")
 print0(f"Tokens : Scaling params ratio: {total_batch_size * num_iterations / num_scaling_params:.2f}") # e.g. Chinchilla was ~20
 print0(f"Total training FLOPs estimate: {num_flops_per_token * total_tokens:e}")
@@ -442,13 +514,25 @@ print0(f"Tokens / micro-batch: {world_tokens_per_fwdbwd:,}")
 print0(f"Total batch size {total_batch_size:,} => gradient accumulation steps: {grad_accum_steps}")
 
 # Go!
+class _LoopWrap(torch.nn.Module):
+    def __init__(self, m, r: int):
+        super().__init__()
+        self.m, self.r = m, r
+        self.config = m.config
+        self.max_seq_len = getattr(m, "max_seq_len", m.config.sequence_len)
+    def get_device(self):
+        return self.m.get_device()
+    def forward(self, ix, tg=None, loss_reduction='none', logit_positions=None):
+        return self.m(ix, tg, loss_reduction=loss_reduction, logit_positions=logit_positions, loop_passes=self.r)
+
 while True:
     last_step = step == num_iterations # loop runs num_iterations+1 times so that we can eval/save at the end
     # where the run is at this step, before its update: the x-axes of every log at this step (eval and training)
+    _cum_flops = (min(step, loop_start_step) * _f1 + max(0, step - loop_start_step) * _f_active) * total_batch_size if loop_pass_pool else num_flops_per_token * total_batch_size * step
     progress = {
         "run_progress": step / num_iterations,
         "throughput/total_tokens": total_batch_size * step,
-        "throughput/total_gflops": num_flops_per_token * total_batch_size * step / 1e9,
+        "throughput/total_gflops": _cum_flops / 1e9,
         "throughput/total_training_time": total_training_time,
     }
 
@@ -458,7 +542,8 @@ while True:
         val_loader = build_val_loader()
         eval_steps = args.eval_tokens // (args.device_batch_size * args.max_seq_len * ddp_world_size)
         with disable_fp8(model):
-            val_bpb, val_loss = evaluate_bpb(model, val_loader, eval_steps, token_bytes)
+            eval_m = _LoopWrap(model, 1) if (args.loop_mode and step < loop_start_step) else model
+            val_bpb, val_loss = evaluate_bpb(eval_m, val_loader, eval_steps, token_bytes)
         print0(f"Step {step:05d} | Validation bpb: {val_bpb:.6f}")
         if val_bpb < min_val_bpb:
             min_val_bpb = val_bpb
@@ -487,7 +572,7 @@ while True:
 
     # once in a while: sample from the model (only on master process)
     # use the original uncompiled model because the inputs keep changing shape
-    if args.sample_every > 0 and master_process and (last_step or (step > 0 and step % args.sample_every == 0)):
+    if args.sample_every > 0 and (not args.loop_mode) and master_process and (last_step or (step > 0 and step % args.sample_every == 0)):
         model.eval()
         prompts = [
             "The capital of France is",
@@ -532,6 +617,49 @@ while True:
 
     # termination conditions (TODO: possibly also add loss explosions etc.)
     if last_step:
+        if args.loop_mode:
+            # End-of-run full test-time loop generalization sweep across R=1..16 (+ CORE at R=1 and R_best)
+            orig_model.eval()
+            full_eval_steps = max(1, args.eval_tokens // (args.device_batch_size * args.max_seq_len * ddp_world_size))
+            loop_diag = {}
+            r_bpbs = {}
+            max_train_r = max(loop_pass_pool) if loop_pass_pool else 4
+            sweep_rs = (1, 2, 3, 4, 6, 8, 12, 16, 24, 32) if max_train_r >= 8 else (1, 2, 3, 4, 6, 8, 12, 16)
+            for r_test in sweep_rs:
+                vl = build_val_loader()
+                with disable_fp8(orig_model):
+                    bpb_r, _ = evaluate_bpb(_LoopWrap(orig_model, r_test), vl, full_eval_steps, token_bytes)
+                r_bpbs[r_test] = bpb_r
+                loop_diag[f"loop/val_bpb_R{r_test}"] = bpb_r
+                print0(f"LOOP sweep | R={r_test} val bpb: {bpb_r:.6f}")
+
+            if orig_model.loop_trunk is not None and orig_model.loop_trunk._last_beta_stats:
+                stats_str = " | ".join(
+                    f"p{p}:{m:.3f}±{s:.3f}[{lo:.2f},{hi:.2f}]"
+                    for p, m, s, lo, hi in orig_model.loop_trunk._last_beta_stats
+                )
+                print0(f"INFILOOP beta (R={sweep_rs[-1]}) | {stats_str}")
+                for p, m, s, lo, hi in orig_model.loop_trunk._last_beta_stats:
+                    loop_diag[f"infiloop/beta_mean_p{p}"] = m
+                    loop_diag[f"infiloop/beta_std_p{p}"] = s
+            if orig_model.loop_trunk is not None and orig_model.loop_trunk._last_mh_beta_stats:
+                last_p, last_hs = orig_model.loop_trunk._last_mh_beta_stats[-1]
+                h_str = " ".join(f"h{h}:{v:.3f}" for h, v in enumerate(last_hs))
+                print0(f"INFILOOP_MH head betas (p={last_p}) | {h_str}")
+                for h, v in enumerate(last_hs):
+                    loop_diag[f"infiloop/mh_beta_h{h}"] = v
+
+            best_r = min(r_bpbs, key=r_bpbs.get)
+            loop_diag["loop/best_r"] = best_r
+            loop_diag["loop/best_val_bpb"] = r_bpbs[best_r]
+            print0(f"LOOP sweep | BEST R={best_r} val bpb: {r_bpbs[best_r]:.6f} (vs R=1: {r_bpbs[best_r] - r_bpbs[1]:+.6f}, vs R=2: {r_bpbs[best_r] - r_bpbs[2]:+.6f})")
+            extra_core_rs = [r for r in sorted({1, best_r}) if r != args.loop_eval_r]
+            for r_c in extra_core_rs:
+                with disable_fp8(orig_model):
+                    cres = evaluate_core(_LoopWrap(orig_model, r_c), tokenizer, device, max_per_task=args.core_metric_max_per_task)
+                loop_diag[f"loop/core_R{r_c}"] = cres["core_metric"]
+                print0(f"LOOP sweep | R={r_c} CORE metric: {cres['core_metric']:.4f}")
+            wandb_run.log({**loop_diag, **progress}, step=step)
         break
 
     # -------------------------------------------------------------------------
@@ -541,7 +669,12 @@ while True:
     t0 = time.time()
     loss_sum = 0 # for logging: this step's loss summed over its micro-batches
     for micro_step in range(grad_accum_steps):
-        loss = model(x, y)
+        if args.loop_mode:
+            m_idx = step * grad_accum_steps + micro_step
+            s_p = 1 if step < loop_start_step else loop_pass_pool[m_idx % len(loop_pass_pool)]
+            loss = model(x, y, loop_passes=s_p, loop_deq_grad=args.loop_deq_grad)
+        else:
+            loss = model(x, y)
         loss_sum = loss_sum + loss.detach()
         loss = loss / grad_accum_steps # each .backward() is a grad sum => normalize loss here
         if scaler is not None:
@@ -554,8 +687,10 @@ while True:
     lrm = get_lr_multiplier(step)
     muon_momentum = get_muon_momentum(step)
     muon_weight_decay = get_weight_decay(step)
+    loop_ramp = min(1.0, (step - loop_start_step + 1) / 20.0) if (loop_start_step > 0 and step >= loop_start_step) else 1.0
     for group in optimizer.param_groups:
-        group["lr"] = group["initial_lr"] * lrm
+        g_lrm = lrm * loop_ramp if group.get("name") == "loop" else lrm
+        group["lr"] = group["initial_lr"] * g_lrm
         if group['kind'] == 'muon':
             group["momentum"] = muon_momentum
             group["weight_decay"] = muon_weight_decay
@@ -657,6 +792,6 @@ print0(f"Total training time: {total_training_time/60:.2f}m")
 if val_bpb is not None:
     print0(f"Minimum validation bpb: {min_val_bpb:.6f}")
 
-# cleanup
-wandb_run.finish() # wandb run finish
+# cleanup: tear down NCCL across all ranks together BEFORE Rank 0 blocks on wandb upload
 compute_cleanup()
+wandb_run.finish() # wandb run finish
