@@ -282,6 +282,9 @@ class MuonAdamW(torch.optim.Optimizer):
         param_infos = {}
         for p in group['params']:
             grad = p.grad
+            if grad is None:
+                param_infos[p] = None
+                continue
             if world_size == 1:
                 # Single rank: no communication, update the full param in place
                 param_infos[p] = dict(future=None, grad_slice=grad, is_small=True)
@@ -301,6 +304,9 @@ class MuonAdamW(torch.optim.Optimizer):
     def _reduce_muon(self, group: dict, world_size: int) -> dict:
         """Launch async reduce op for Muon group. Returns info dict."""
         params = group['params']
+        if all(p.grad is None for p in params):
+            return dict(skipped=True)
+        assert all(p.grad is not None for p in params), "Partial None grads in Muon group"
         if world_size == 1:
             # Single rank: this rank owns all params, the stacked grads are the "chunk"
             grad_chunk = torch.stack([p.grad for p in params])
@@ -328,6 +334,8 @@ class MuonAdamW(torch.optim.Optimizer):
         param_infos = info['param_infos']
         for p in group['params']:
             pinfo = param_infos[p]
+            if pinfo is None:
+                continue
             if pinfo['future'] is not None:
                 pinfo['future'].wait()
             grad_slice = pinfo['grad_slice']
@@ -369,6 +377,8 @@ class MuonAdamW(torch.optim.Optimizer):
 
     def _compute_muon(self, group: dict, info: dict, gather_list: list, rank: int) -> None:
         """Wait for reduce, compute Muon updates, launch gather."""
+        if info.get('skipped'):
+            return
         if info['future'] is not None:
             info['future'].wait()
         params = group['params']
