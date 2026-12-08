@@ -769,6 +769,8 @@ while True:
             lam = orig_model.loop_trunk.halt_lambda
             # Signed equality dual ascent: enforces E[passes] == target_passes without collapse
             lam.add_(args.loop_dual_lr * (mean_passes - args.loop_target_passes)).clamp_(-2.0, 2.0)
+            # Keep bias inside active STE range [-4, 4] so dual pressure always steers immediately
+            orig_model.loop_trunk.halt_b.data.clamp_(-4.0, 4.0)
             frac = (acc[2:] / acc[1]).tolist()
             dg = getattr(orig_model.loop_trunk, "_last_direct_gain", None)
             dg_val = dg.item() if dg is not None else 0.0

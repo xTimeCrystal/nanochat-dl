@@ -630,8 +630,14 @@ class GPT(nn.Module):
         x0_params = [] if attn_res else [self.x0_lambdas]
         smear_params = [self.smear_gate.weight, self.smear_lambda] + ([] if attn_res else [self.backout_lambda])
         attn_res_params = [self.transformer.h.pseudo_queries] if attn_res else []
-        loop_params = list(self.loop_trunk.parameters()) if self.loop_trunk is not None else []
-        assert sum(p.numel() > 0 for p in self.parameters()) == len(matrix_params) + len(embedding_params) + len(lm_head_params) + len(value_embeds_params) + len(resid_params) + len(x0_params) + len(smear_params) + len(attn_res_params) + len(loop_params)
+        if self.loop_trunk is not None and getattr(self.loop_trunk, "_is_rl", False):
+            halt_params = [self.loop_trunk.halt_w, self.loop_trunk.halt_b]
+            halt_ids = {id(p) for p in halt_params}
+            loop_params = [p for p in self.loop_trunk.parameters() if id(p) not in halt_ids]
+        else:
+            halt_params = []
+            loop_params = list(self.loop_trunk.parameters()) if self.loop_trunk is not None else []
+        assert sum(p.numel() > 0 for p in self.parameters()) == len(matrix_params) + len(embedding_params) + len(lm_head_params) + len(value_embeds_params) + len(resid_params) + len(x0_params) + len(smear_params) + len(attn_res_params) + len(loop_params) + len(halt_params)
 
         # Scale the LR for the AdamW parameters by ∝1/√dmodel (tuned for 768 dim model)
         dmodel_lr_scale = (model_dim / 768) ** -0.5
@@ -655,6 +661,9 @@ class GPT(nn.Module):
             param_groups.append(dict(kind='adamw', name='attn_res', params=attn_res_params, lr=attn_res_lr, betas=(0.8, 0.95), eps=1e-10, weight_decay=0.0))
         if loop_params:
             param_groups.append(dict(kind='adamw', name='loop', params=loop_params, lr=loop_lr, betas=(0.8, 0.95), eps=1e-10, weight_decay=0.0))
+        if halt_params:
+            # Smooth policy LR (0.005) + light WD on halt_w/halt_b so halting logits never slam into saturation
+            param_groups.append(dict(kind='adamw', name='halt', params=halt_params, lr=0.005, betas=(0.8, 0.95), eps=1e-10, weight_decay=0.01))
         # Muon groups (matrix params, grouped by shape for stacking; an expert stack (E, out, in) is E matrices)
         for shape in sorted({p.shape for p in matrix_params}):
             group_params = [p for p in matrix_params if p.shape == shape]
