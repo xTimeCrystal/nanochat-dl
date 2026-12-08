@@ -58,6 +58,7 @@ parser.add_argument("--moe-intermediate-size", type=int, default=None, help="hid
 parser.add_argument("--shared-intermediate-size", type=int, default=None, help="hidden width of the shared part, which every token goes through")
 parser.add_argument("--window-pattern", type=str, default="SSSL", help="sliding window pattern tiled across layers: L=full, S=half context (e.g. 'SSL')")
 parser.add_argument("--attn-res", action="store_true", help="Attention Residuals: every sublayer reads a softmax-over-depth mixture of all earlier outputs instead of a residual stream")
+parser.add_argument("--two-stream-mode", type=str, default="", choices=["", "mlp_add_attn_ar", "attn_add_mlp_ar", "mlp_add_dynq_attn_ar", "attn_add_dynq_mlp_ar", "emb_add_dynq_bank", "delta_ar", "soft_token_attn_ar", "dual_ar_split", "dual_ar_crossq"], help="Asymmetric 2-stream residual backbone mode (non-looped)")
 parser.add_argument("--value-embeds", action=argparse.BooleanOptionalAction, default=False, help="value embeddings (ResFormer): a gated token embedding added to the values of alternating layers")
 # Looped Attention Residuals (InfiLoop)
 parser.add_argument("--loop-mode", type=str, default="", choices=["", "infiloop_salpha_rot", "infiloop_rot", "infiloop_mh", "infiloop_gated", "cross_gated", "infiloop_gs"], help="Looped AttnRes trunk mode (empty = disabled)")
@@ -191,6 +192,7 @@ def build_model_meta(depth, dense=False):
         sequence_len=args.max_seq_len, vocab_size=vocab_size,
         n_layer=depth, n_head=num_heads, n_kv_head=num_heads, n_embd=model_dim,
         window_pattern=args.window_pattern, value_embeds=args.value_embeds, attn_res=(args.attn_res and not dense),
+        two_stream_mode=(args.two_stream_mode if not dense else ""),
         **mlp, **loop_cfg,
     )
     with torch.device("meta"):

@@ -43,6 +43,8 @@ class GPTConfig:
     # Attention Residuals (nanochat/attn_res.py): every attention and MLP reads a softmax-over-depth mixture of the
     # embedding and all earlier sublayer outputs instead of a residual stream (no resid/x0 lambdas, no backout)
     attn_res: bool = False
+    # Asymmetric Two-Stream Residuals (nanochat/two_stream.py): non-looped split residual backbones
+    two_stream_mode: str = ""
     # The MLP is a Mixture of Experts (Kimi K3 style): a shared part, which every token goes through, plus routed experts
     # (nanochat/moe.py), of which a token goes through num_experts_per_token. shared_intermediate_size is the shared part's
     # whole hidden width (0 = none), moe_intermediate_size one routed expert's. The dense MLP: shared 4 * n_embd, no experts.
@@ -241,7 +243,13 @@ class GPT(nn.Module):
         padded_vocab_size = ((config.vocab_size + pad_vocab_size_to - 1) // pad_vocab_size_to) * pad_vocab_size_to
         if padded_vocab_size != config.vocab_size:
             print0(f"Padding vocab_size from {config.vocab_size} to {padded_vocab_size} for efficiency")
-        if config.attn_res: # every sublayer is a block of the backbone, the embedding its input
+        use_backbone = config.attn_res or bool(config.two_stream_mode)
+        if config.two_stream_mode:
+            assert not config.loop_mode, "--two-stream-mode and --loop-mode are mutually exclusive"
+            from nanochat.two_stream import TwoStreamBackbone
+            blocks = nn.ModuleList([m for i in range(config.n_layer) for m in (AttnResAttention(config, i, self.window_sizes[i]), AttnResMLP(config))])
+            h = TwoStreamBackbone(blocks, config.n_embd, config.two_stream_mode, Linear)
+        elif config.attn_res: # every sublayer is a block of the backbone, the embedding its input
             from nanochat.attn_res import AttnResBackbone # (Triton kernels: imported only in this mode)
             h = AttnResBackbone(nn.ModuleList([m for i in range(config.n_layer) for m in (AttnResAttention(config, i, self.window_sizes[i]), AttnResMLP(config))]),
                                 config.n_embd, starts=range(2 * config.n_layer), norm_input=True, norm_keys=True, norm_output=True)
@@ -258,7 +266,7 @@ class GPT(nn.Module):
             self.loop_trunk = LoopedAttnResTrunk(config)
         else:
             self.loop_trunk = None
-        if not config.attn_res:
+        if not use_backbone:
             # Per-layer learnable scalars (inspired by modded-nanogpt)
             # resid_lambdas: scales the residual stream at each layer (init 1.0 = neutral)
             # x0_lambdas: blends initial embedding back in at each layer (init 0.0 = disabled)
@@ -324,7 +332,9 @@ class GPT(nn.Module):
 
         # Per-layer scalars
         n_layer = self.config.n_layer
-        if self.config.attn_res:
+        if self.config.two_stream_mode:
+            self.transformer.h.init_weights()
+        elif self.config.attn_res:
             torch.nn.init.zeros_(self.transformer.h.pseudo_queries) # uniform mixtures at the start
             if self.loop_trunk is not None:
                 self.loop_trunk.init_weights()
@@ -365,7 +375,7 @@ class GPT(nn.Module):
 
     def layers(self):
         """(attention, MLP) of every layer."""
-        if self.config.attn_res:
+        if self.config.attn_res or self.config.two_stream_mode:
             b = self.transformer.h.blocks
             return [(b[2 * i], b[2 * i + 1]) for i in range(self.config.n_layer)]
         return [(block.attn, block.mlp) for block in self.transformer.h]
@@ -550,7 +560,13 @@ class GPT(nn.Module):
         wte = sum(p.numel() for p in self.transformer.wte.parameters())
         value_embeds = sum(p.numel() for p in self.value_embeds.parameters())
         lm_head = sum(p.numel() for p in self.lm_head.parameters())
-        transformer_matrices = sum(p.numel() for p in self.transformer.h.parameters()) - (self.transformer.h.pseudo_queries.numel() if self.config.attn_res else 0)
+        if self.config.two_stream_mode:
+            non_mat_h = sum(p.numel() for p in self.transformer.h.non_matrix_params())
+        elif self.config.attn_res:
+            non_mat_h = self.transformer.h.pseudo_queries.numel()
+        else:
+            non_mat_h = 0
+        transformer_matrices = sum(p.numel() for p in self.transformer.h.parameters()) - non_mat_h
         scalars = sum(p.numel() for p in self.scalar_params())
         total = wte + value_embeds + lm_head + transformer_matrices + scalars
         c = self.config # the matrices a token goes through: all but the routers and the routed experts it is not sent to
@@ -568,6 +584,8 @@ class GPT(nn.Module):
 
     def scalar_params(self):
         """The small parameters outside the matrices and embeddings."""
+        if self.config.two_stream_mode:
+            return self.transformer.h.non_matrix_params() + [self.smear_gate.weight, self.smear_lambda]
         if self.config.attn_res:
             ps = [self.transformer.h.pseudo_queries, self.smear_gate.weight, self.smear_lambda]
             if self.loop_trunk is not None:
@@ -579,17 +597,27 @@ class GPT(nn.Module):
         model_dim = self.config.n_embd
 
         # Separate out all parameters into groups
-        attn_res = self.config.attn_res
+        use_backbone = self.config.attn_res or bool(self.config.two_stream_mode)
+        if self.config.two_stream_mode:
+            non_mat_ids = {id(p) for p in self.transformer.h.non_matrix_params()}
+            attn_res_params = self.transformer.h.attn_res_params()
+            loop_params = self.transformer.h.gate_params()
+        elif self.config.attn_res:
+            non_mat_ids = {id(self.transformer.h.pseudo_queries)}
+            attn_res_params = [self.transformer.h.pseudo_queries]
+            loop_params = list(self.loop_trunk.parameters()) if self.loop_trunk is not None else []
+        else:
+            non_mat_ids = set()
+            attn_res_params = []
+            loop_params = []
         # (a router of routed experts is a matrix too: under AdamW its scores saturate; without shared experts c_fc and c_proj are empty)
-        matrix_params = [p for p in self.transformer.h.parameters() if p.numel() > 0 and (not attn_res or p is not self.transformer.h.pseudo_queries)]
+        matrix_params = [p for p in self.transformer.h.parameters() if p.numel() > 0 and id(p) not in non_mat_ids]
         value_embeds_params = list(self.value_embeds.parameters())
         embedding_params = list(self.transformer.wte.parameters())
         lm_head_params = list(self.lm_head.parameters())
-        resid_params = [] if attn_res else [self.resid_lambdas]
-        x0_params = [] if attn_res else [self.x0_lambdas]
-        smear_params = [self.smear_gate.weight, self.smear_lambda] + ([] if attn_res else [self.backout_lambda])
-        attn_res_params = [self.transformer.h.pseudo_queries] if attn_res else []
-        loop_params = list(self.loop_trunk.parameters()) if self.loop_trunk is not None else []
+        resid_params = [] if use_backbone else [self.resid_lambdas]
+        x0_params = [] if use_backbone else [self.x0_lambdas]
+        smear_params = [self.smear_gate.weight, self.smear_lambda] + ([] if use_backbone else [self.backout_lambda])
         assert sum(p.numel() > 0 for p in self.parameters()) == len(matrix_params) + len(embedding_params) + len(lm_head_params) + len(value_embeds_params) + len(resid_params) + len(x0_params) + len(smear_params) + len(attn_res_params) + len(loop_params)
 
         # Scale the LR for the AdamW parameters by ∝1/√dmodel (tuned for 768 dim model)
@@ -604,13 +632,13 @@ class GPT(nn.Module):
         ]
         if self.config.value_embeds:
             param_groups.append(dict(kind='adamw', name='value_embeds', params=value_embeds_params, lr=embedding_lr * dmodel_lr_scale * 0.5, betas=(0.8, 0.995), eps=1e-10, weight_decay=0.01))
-        if not attn_res: # (the dense groups in their original order: optimizer checkpoints load by group position)
+        if not use_backbone: # (the dense groups in their original order: optimizer checkpoints load by group position)
             param_groups += [
                 dict(kind='adamw', name='resid', params=resid_params, lr=scalar_lr * 0.01, betas=(0.8, 0.95), eps=1e-10, weight_decay=0.05),
                 dict(kind='adamw', name='x0', params=x0_params, lr=scalar_lr, betas=(0.96, 0.95), eps=1e-10, weight_decay=0.0),  # higher beta1 for x0
             ]
         param_groups.append(dict(kind='adamw', name='smear', params=smear_params, lr=0.2, betas=(0.8, 0.95), eps=1e-10, weight_decay=0.0))
-        if attn_res: # pseudo-queries: Adam at attn_res_lr as given (no dmodel scaling), no weight decay
+        if attn_res_params: # pseudo-queries: Adam at attn_res_lr as given (no dmodel scaling), no weight decay
             param_groups.append(dict(kind='adamw', name='attn_res', params=attn_res_params, lr=attn_res_lr, betas=(0.8, 0.95), eps=1e-10, weight_decay=0.0))
         if loop_params:
             param_groups.append(dict(kind='adamw', name='loop', params=loop_params, lr=loop_lr, betas=(0.8, 0.95), eps=1e-10, weight_decay=0.0))
@@ -665,7 +693,7 @@ class GPT(nn.Module):
                 x = x + gate * x_pre_smear
 
         # Forward the trunk of the Transformer
-        if self.config.attn_res:
+        if self.config.attn_res or self.config.two_stream_mode:
             ves = {int(i): ve(idx).to(x.dtype) for i, ve in self.value_embeds.items()}
             if self.loop_trunk is not None:
                 passes = self.config.loop_eval_r if loop_passes is None else loop_passes
