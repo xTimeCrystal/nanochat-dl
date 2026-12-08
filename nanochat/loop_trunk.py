@@ -18,6 +18,11 @@ Core mechanism (all modes are exact bit-for-bit R=1 identity with zero overhead)
      - "infiloop_gated": additive cross-pass update without tangent projection (radial-drift ablation).
      - "cross_gated":    1-pass-only bank without streaming InfiLoop recurrence.
      - "infiloop_gs":    Gauss-Seidel in-place slot update (vs Jacobi pass-boundary update).
+  5. "infiloop_adaptive": infiloop_salpha_rot with a per-token number of passes. After each Core pass every token still
+     looping samples whether to run another one, Bernoulli(sigmoid(<RMSNorm(h_end), halt_w> + halt_b)) with h_end its
+     end-of-pass state (the Coda's first mixture). Later passes run only the tokens still looping, gathered: attention reads
+     every other token's keys/values from the last pass that token completed. Trained with REINFORCE (gpt.py): `rollouts`
+     samples of the decisions per sequence share the Prelude and pass 1, each is the others' baseline.
 
 Supports:
   - Prelude-Core-Coda partitioning: Prelude [0, loop_start), Core [loop_start, loop_end), Coda [loop_end, n_layer).
@@ -38,7 +43,48 @@ VALID_LOOP_MODES = (
     "infiloop_gated",
     "cross_gated",
     "infiloop_gs",
+    "infiloop_adaptive",
 )
+
+ADAPTIVE_BLOCK = 128  # flex-attention block size of the gathered passes
+
+
+def _continue_prob_for(target_passes: float, max_passes: int) -> float:
+    """Continue probability c whose geometric pass count, capped at max_passes, has mean target_passes:
+    E[passes] = sum_{k<max_passes} c^k (bisection; the mean grows with c)."""
+    assert 1.0 <= target_passes < max_passes, f"need 1 <= target_passes={target_passes} < max_passes={max_passes}"
+    lo, hi = 0.0, 1.0
+    for _ in range(60):
+        c = 0.5 * (lo + hi)
+        lo, hi = (c, hi) if sum(c ** k for k in range(max_passes)) < target_passes else (lo, c)
+    return 0.5 * (lo + hi)
+
+
+def _gathered_block_mask(rows: torch.Tensor, pos: torch.Tensor, n_rows: int, T: int, window: int):
+    """Flex-attention mask of gathered queries over every token's keys: query i (token pos[i] of row rows[i], sorted by
+    (row, pos)) reads the keys of its own row at positions pos[i] - window .. pos[i] (all up to pos[i] if window < 0: the
+    layer's flash-attention window); the keys are n_rows rows of T (a multiple of the block size; positions past the
+    sequence are padding, never read), row-major.
+    A query block lists, per row it holds, that row's key blocks up to its latest query: nothing outside them is read."""
+    from torch.nn.attention.flex_attention import BlockMask
+    BS, dev, N = ADAPTIVE_BLOCK, rows.device, rows.numel()
+    nqb, nkb = (N + BS - 1) // BS, n_rows * T // BS
+    last = rows * T + pos                                       # flat key index of each query's own token
+    # per (query block, row): the last key block a query of that row in the block reads (-1: none); no host sync
+    reach = torch.full((nqb * n_rows,), -1, dtype=last.dtype, device=dev).scatter_reduce_(
+        0, torch.arange(N, device=dev) // BS * n_rows + rows, last // BS, "amax").view(nqb, n_rows)
+    kb = torch.arange(nkb, device=dev)
+    needed = kb <= reach[:, kb // (T // BS)]                    # (nqb, nkb): key block kb of its row, up to the reach
+    kv_num = needed.sum(-1, dtype=torch.int32)
+    kv_idx = torch.argsort((~needed).to(torch.int8), dim=-1, stable=True).int()  # the needed blocks first, ascending
+    first = rows * T if window < 0 else torch.maximum(rows * T, last - window)  # (the kernels wrap a partial last
+    # block's query rows into range: no padding to whole blocks)
+
+    def mask_mod(b, h, q_idx, kv_idx_):
+        return (kv_idx_ <= last[q_idx]) & (kv_idx_ >= first[q_idx])
+
+    return BlockMask.from_kv_blocks(kv_num[None, None], kv_idx[None, None], BLOCK_SIZE=BS, mask_mod=mask_mod,
+                                    seq_lengths=(N, n_rows * T))
 
 VALID_DECAY_TYPES = ("dynamic", "static", "none")
 
@@ -228,8 +274,11 @@ class LoopedAttnResTrunk(nn.Module):
 
         self._is_mh = self.mode == "infiloop_mh"
         self._is_infiloop = self.mode != "cross_gated"
-        self._is_rot = self.mode in ("infiloop_salpha_rot", "infiloop_rot", "infiloop_mh")
+        self._is_rot = self.mode in ("infiloop_salpha_rot", "infiloop_rot", "infiloop_mh", "infiloop_adaptive")
         self._is_gs = self.mode == "infiloop_gs"
+        self._is_adaptive = self.mode == "infiloop_adaptive"
+        self.max_passes = config.loop_max_passes
+        self.target_passes = config.loop_target_passes
         self._beta_bias_init = _beta_bias_for(self.beta_init)
 
         n_reads = 2 * (config.n_layer - config.loop_start) + 1  # Core sublayers + Coda sublayers + final readout
@@ -248,7 +297,7 @@ class LoopedAttnResTrunk(nn.Module):
                 self.infi_w_z = nn.Parameter(torch.zeros(j_slots, H, hd))
                 self.infi_w_h = nn.Parameter(torch.zeros(j_slots, H, hd))
         else:
-            alpha_dim = 1 if self.mode == "infiloop_salpha_rot" else config.n_embd
+            alpha_dim = 1 if self.mode in ("infiloop_salpha_rot", "infiloop_adaptive") else config.n_embd
             self.cross_q = nn.Parameter(torch.zeros(n_reads, config.n_embd))
             self.cross_alpha = nn.Parameter(torch.zeros(n_reads, alpha_dim))
             self.cross_gate_w = nn.Parameter(torch.zeros(n_reads, config.n_embd))
@@ -261,10 +310,20 @@ class LoopedAttnResTrunk(nn.Module):
                     self.infi_w_z = nn.Parameter(torch.zeros(j_slots, config.n_embd))
                     self.infi_w_h = nn.Parameter(torch.zeros(j_slots, config.n_embd))
 
+        if self._is_adaptive:  # the halting readout of the end-of-pass state, and the pass budget's dual variable
+            assert self.decay_type == "dynamic" and config.n_kv_head == config.n_head and not config.value_embeds
+            self.halt_w = nn.Parameter(torch.zeros(config.n_embd))
+            self.halt_b = nn.Parameter(torch.zeros(1))
+            self.register_buffer("halt_lambda", torch.zeros(1))  # cost per pass (nats/token), dual ascent in base_train
+
         object.__setattr__(self, "_compiled_blocks", None)
+        object.__setattr__(self, "_compiled_kv", None)
+        object.__setattr__(self, "_compiled_pass", None)  # infiloop_adaptive's gathered pass (dynamic shapes)
         object.__setattr__(self, "_compiled_shape", None)
         object.__setattr__(self, "_last_beta_stats", None)
         object.__setattr__(self, "_last_mh_beta_stats", None)
+        object.__setattr__(self, "_adaptive_aux", None)  # last adaptive forward: per-token log-prob of its decisions, passes
+        object.__setattr__(self, "_adaptive_acc", None)  # pass-count totals of the training forwards since the last read
 
     @torch.no_grad()
     def init_weights(self):
@@ -286,11 +345,19 @@ class LoopedAttnResTrunk(nn.Module):
             if self.decay_type == "dynamic":
                 nn.init.zeros_(self.infi_w_z)
                 nn.init.zeros_(self.infi_w_h)
+        if self._is_adaptive:  # start at the budget: every token continues with the c whose mean pass count is the target
+            nn.init.zeros_(self.halt_w)
+            c = _continue_prob_for(self.target_passes, self.max_passes)
+            self.halt_b.fill_(math.log(c / (1.0 - c)))
+            self.halt_lambda.zero_()
 
     def compile_blocks(self, h_backbone):
         """Compile individual AttnRes blocks once for fast looped forward/backward."""
         object.__setattr__(self, "_compiled_blocks", [torch.compile(blk, dynamic=False) for blk in h_backbone.blocks])
         object.__setattr__(self, "_compiled_shape", None)
+        if self._is_adaptive:  # pass 1's attention also returns its keys/values
+            object.__setattr__(self, "_compiled_kv", {j: torch.compile(blk.forward_kv, dynamic=False)
+                                                      for j, blk in enumerate(h_backbone.blocks) if hasattr(blk, "forward_kv")})
 
     @torch.compiler.disable
     def _mix_cross(self, read_idx: int, h_self: torch.Tensor, bank: torch.Tensor) -> torch.Tensor:
@@ -353,10 +420,168 @@ class LoopedAttnResTrunk(nn.Module):
             h_out = self._mix_cross(nb, h_out, cross_bank)
         return h_out
 
+    def _gathered_pass(self, blocks, U, x0, prelude, state, k_buf, v_buf, rows, pos, n_rows: int, cos_sin):
+        """One Core pass of the gathered tokens (n of them), traced whole by torch.compile with n symbolic (the block
+        mask is built in here for that: built outside, its token count would be a constant and every pass recompile).
+        The AttnRes reads are those of attn_res._Stream (full AttnRes: mixture i reads the input and the outputs of blocks
+        0..i-1, softmax of u_i . RMSNorm(v_k), RMSNorm of the sum), written out for the compiler. Returns the Core
+        outputs (J, n, C), the bank state, the keys/values buffers and the end-of-pass state (the Coda's first mixture)."""
+        s2, e2 = 2 * self.loop_start, 2 * self.loop_end
+        C = x0.size(-1)
+        bmasks = {w: _gathered_block_mask(rows, pos, n_rows, k_buf[s2].size(1), w)  # one per attention window
+                  for w in sorted({blocks[j].window_size[0] for j in range(s2, e2, 2)})}
+
+        def read(srcs, i):
+            v = torch.stack(srcs, 0).float()  # (i + 1, n, C)
+            w = torch.softmax((F.rms_norm(v, (C,)) * U[i]).sum(-1), dim=0)
+            return F.rms_norm((w.unsqueeze(-1) * v).sum(0), (C,)).to(x0.dtype)
+
+        srcs, zs = [x0, *prelude], []
+        k_buf, v_buf = dict(k_buf), dict(v_buf)
+        for j in range(s2, e2):
+            rel = j - s2
+            inp = _cross_res_rot_compiled(read(srcs, j).unsqueeze(0), state[3], self.cross_q[rel], self.cross_alpha[rel],
+                                          self.cross_gate_w[rel], self.cross_gate_b[rel]).squeeze(0)
+            if j % 2 == 0:
+                y, k_buf[j], v_buf[j] = blocks[j].forward_gathered(inp, rows, pos, k_buf[j], v_buf[j],
+                                                                   bmasks[blocks[j].window_size[0]], cos_sin)
+            else:
+                y = blocks[j](inp, {}, cos_sin, None)
+            srcs.append(y)
+            zs.append(y)
+        z = torch.stack(zs, 0)
+        state = _infiloop_step_compiled(z.unsqueeze(1), *state, self.infi_q, self.infi_w_z, self.infi_w_h, self.infi_b_beta, 0)[:4]
+        return z, state, k_buf, v_buf, read(srcs, e2)
+
     @torch.compiler.disable
-    def forward(self, h_backbone, x, ves, cos_sin, kv_cache=None, passes: int = 1, deq_grad: int = 0):
-        """Run looped AttnRes trunk for `passes` Core iterations (bit-for-bit standard AttnRes when passes == 1)."""
+    def _forward_adaptive(self, h_backbone, x, ves, cos_sin, max_passes: int, rollouts: int):
+        """infiloop_adaptive: every token runs pass 1, then samples after each pass whether to run another (at most
+        max_passes). Pass p > 1 runs only the tokens still looping, gathered (their stream, bank and Core blocks; attention
+        over every token's latest keys/values), so a token's extra passes cost that token alone. `rollouts` independent
+        samples of the decisions share the Prelude and pass 1; the Coda runs per rollout. Returns (rollouts * B, T, C);
+        self._adaptive_aux: per token, the summed log-probability of its decisions and its pass count, (rollouts, B, T)."""
         from nanochat.attn_res import _Stream
+        assert self.training or rollouts == 1
+        B, T, C = x.shape
+        blocks = h_backbone.blocks  # the gathered passes (their shapes change every pass): uncompiled
+        if self.training and self._compiled_blocks is not None and self._compiled_shape is None:
+            object.__setattr__(self, "_compiled_shape", (B, T))
+        # the full passes: compiled at the training shape (training, and the evaluations at that shape)
+        compiled = self._compiled_blocks is not None and (self.training or (B, T) == self._compiled_shape)
+        full = self._compiled_blocks if compiled else blocks
+        full_kv = self._compiled_kv if compiled else {j: blk.forward_kv for j, blk in enumerate(blocks) if hasattr(blk, "forward_kv")}
+        nb, s2, e2 = len(blocks), 2 * self.loop_start, 2 * self.loop_end
+        J = e2 - s2
+        U = F.pad(h_backbone.pseudo_queries.float(), (0, 0, 1, 0))
+        norms = (h_backbone.norm_input, h_backbone.norm_keys, h_backbone.norm_output)
+        N, G, dev = B * T, rollouts, x.device
+        Tp = -(-T // ADAPTIVE_BLOCK) * ADAPTIVE_BLOCK  # the keys/values buffers' rows: whole flex-attention blocks
+
+        def decide(h):  # sample "run another pass" from the end-of-pass state h (n, C): (decision, its log-probability)
+            logit = (F.rms_norm(h.float(), (C,)) * self.halt_w.float()).sum(-1) + self.halt_b.float()
+            more = torch.rand_like(logit) < torch.sigmoid(logit.detach())
+            return more, torch.where(more, F.logsigmoid(logit), F.logsigmoid(-logit))
+
+        # Prelude and pass 1 over every token, once for all rollouts; the stream ends at the Coda's first mixture
+        stream = _Stream(x, U[:e2 + 1], h_backbone.starts[:e2], *norms)
+        prelude = []
+        for j in range(s2):
+            y = full[j](stream.read(), ves, cos_sin, None)
+            stream.add(y)
+            prelude.append(y.reshape(N, C))
+        z1, k_buf, v_buf = [], {}, {}
+        for j in range(s2, e2):
+            inp = stream.read()
+            if j % 2 == 0:  # attention: its keys/values are where the later passes start
+                y, k_buf[j], v_buf[j] = full_kv[j](inp, ves, cos_sin)
+            else:
+                y = full[j](inp, ves, cos_sin, None)
+            stream.add(y)
+            z1.append(y.reshape(N, C))
+        z1 = torch.stack(z1, 0)  # (J, N, C)
+        m0, d0, n0, h0 = self._infiloop_init(z1.unsqueeze(1))  # (m, d, n, h) of the bank, each (J, 1, N, ...)
+        state = (m0, d0 + 0 * m0, n0, h0)  # d0 (ones) in the graph like every later d: one compiled pass graph, not two
+
+        def split(more):  # positions of the tokens that run another pass, then of those that stop, each ascending
+            n_more = int(more.sum())  # the one host sync of a pass: the sizes of the next one
+            order = torch.argsort((~more).to(torch.int8), stable=True)
+            return order[:n_more], order[n_more:]
+
+        tok = torch.arange(N, device=dev).repeat(G)  # flat id g * N + i -> its token i
+        if max_passes > 1:
+            more, logp = decide(stream.read().reshape(N, C).repeat(G, 1))
+        else:
+            more, logp = torch.zeros(G * N, dtype=torch.bool, device=dev), torch.zeros(G * N, device=dev)
+        act, stop = split(more)  # flat ids (as tok's positions): still looping, ascending, i.e. sorted by (row, position)
+        # each token's final pass: its Core outputs and bank, gathered pass by pass for the Coda
+        fin_ids, fin_z, fin_h = [stop], [z1.index_select(1, tok[stop])], [state[3][:, 0].index_select(1, tok[stop])]
+        fin_p = [torch.ones_like(stop)]
+        state = tuple(t.index_select(2, tok[act]) for t in state)
+        if act.numel():  # (G * B, Tp, H, D): each rollout's latest keys/values (positions T.. are padding, never read)
+            k_buf = {j: F.pad(k, (0, 0, 0, 0, 0, Tp - T)).repeat(G, 1, 1, 1) for j, k in k_buf.items()}
+            v_buf = {j: F.pad(v, (0, 0, 0, 0, 0, Tp - T)).repeat(G, 1, 1, 1) for j, v in v_buf.items()}
+        x_flat = x.reshape(N, C)
+        if self._compiled_pass is None:
+            # a few graphs, not one per pass: the token count is symbolic, but the first bank state has no gradient
+            # and small and large counts take different kernels. Past the recompile limit dynamo would run the pass
+            # uncompiled (flex attention's slow reference path), so the limit is raised well above that count.
+            torch._dynamo.config.recompile_limit = max(torch._dynamo.config.recompile_limit, 64)
+            object.__setattr__(self, "_compiled_pass", torch.compile(self._gathered_pass, dynamic=True))
+        for p in range(2, max_passes + 1):
+            if not act.numel():
+                break
+            i_act, rows, pos = act % N, act // T, act % T
+            z, state, k_buf, v_buf, h_end = self._compiled_pass(
+                blocks, U, x_flat.index_select(0, i_act), [t.index_select(0, i_act) for t in prelude], state, k_buf, v_buf,
+                rows, pos, G * B, cos_sin)  # z (J, n, C)
+            if p < max_passes:
+                more, lp = decide(h_end)
+                logp = logp.index_add(0, act, lp)
+            else:
+                more = torch.zeros_like(act, dtype=torch.bool)
+            keep, drop = split(more)  # positions within this pass's tokens
+            fin_ids.append(act.index_select(0, drop)); fin_z.append(z.index_select(1, drop))
+            fin_h.append(state[3][:, 0].index_select(1, drop)); fin_p.append(torch.full_like(drop, p))
+            act = act.index_select(0, keep)
+            state = tuple(t.index_select(2, keep) for t in state)
+
+        # Coda per rollout, over every token's final pass (its stream replays the Prelude and that pass's Core outputs)
+        order = torch.cat(fin_ids)
+        inv = torch.empty_like(order)
+        inv[order] = torch.arange(order.numel(), device=dev)
+        z_fin = torch.cat(fin_z, 1)[:, inv].view(J, G * B, T, C)
+        h_fin = torch.cat(fin_h, 1)[:, inv].view(J, G * B, T, C)
+        st = _Stream(x.repeat(G, 1, 1), U, h_backbone.starts, *norms)
+        for j in range(s2):
+            st.read()
+            st.add(prelude[j].view(B, T, C).repeat(G, 1, 1))
+        for jj in range(J):
+            st.read()
+            st.add(z_fin[jj])
+        out = self._run_coda(st, full, e2, nb, ves, cos_sin, h_fin)
+        passes = torch.cat(fin_p)[inv].float()
+        object.__setattr__(self, "_adaptive_aux", dict(logp=logp.view(G, B, T), passes=passes.view(G, B, T)))
+        with torch.no_grad():  # pass counts summed over the forwards since the last read: total, tokens, histogram 0..max
+            hist = torch.zeros(self.max_passes + 1, device=dev).index_add_(0, passes.long().clamp(max=self.max_passes), torch.ones_like(passes))
+            acc = torch.cat([passes.sum()[None], torch.full((1,), float(passes.numel()), device=dev), hist])
+            object.__setattr__(self, "_adaptive_acc", acc if self._adaptive_acc is None else self._adaptive_acc + acc)
+        return out
+
+    def pop_adaptive_stats(self):
+        """The pass counts of the training forwards since the last call, [total, tokens, histogram 0..max], and a reset."""
+        acc = self._adaptive_acc
+        object.__setattr__(self, "_adaptive_acc", None)
+        return acc
+
+    @torch.compiler.disable
+    def forward(self, h_backbone, x, ves, cos_sin, kv_cache=None, passes: int = 1, deq_grad: int = 0, rollouts: int = 1):
+        """Run looped AttnRes trunk for `passes` Core iterations (bit-for-bit standard AttnRes when passes == 1).
+        infiloop_adaptive: `passes` caps each token's passes; `rollouts` samples of the decisions (training)."""
+        from nanochat.attn_res import _Stream
+
+        if self._is_adaptive:
+            assert kv_cache is None, "infiloop_adaptive: generation with per-pass KV caches is not implemented"
+            return self._forward_adaptive(h_backbone, x, ves, cos_sin, passes, rollouts)
 
         raw_blocks = h_backbone.blocks
         cur_shape = (x.shape[0], x.shape[1])

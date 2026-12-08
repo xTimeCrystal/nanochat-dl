@@ -60,7 +60,12 @@ parser.add_argument("--window-pattern", type=str, default="SSSL", help="sliding 
 parser.add_argument("--attn-res", action="store_true", help="Attention Residuals: every sublayer reads a softmax-over-depth mixture of all earlier outputs instead of a residual stream")
 parser.add_argument("--value-embeds", action=argparse.BooleanOptionalAction, default=False, help="value embeddings (ResFormer): a gated token embedding added to the values of alternating layers")
 # Looped Attention Residuals (InfiLoop)
-parser.add_argument("--loop-mode", type=str, default="", choices=["", "infiloop_salpha_rot", "infiloop_rot", "infiloop_mh", "infiloop_gated", "cross_gated", "infiloop_gs"], help="Looped AttnRes trunk mode (empty = disabled)")
+parser.add_argument("--loop-mode", type=str, default="", choices=["", "infiloop_salpha_rot", "infiloop_rot", "infiloop_mh", "infiloop_gated", "cross_gated", "infiloop_gs", "infiloop_adaptive"], help="Looped AttnRes trunk mode (empty = disabled)")
+parser.add_argument("--loop-max-passes", type=int, default=16, help="infiloop_adaptive: cap on a token's Core passes")
+parser.add_argument("--loop-target-passes", type=float, default=2.0, help="infiloop_adaptive: mean Core passes per token held by the pass cost's dual ascent")
+parser.add_argument("--loop-rollouts", type=int, default=2, help="infiloop_adaptive: samples of the pass decisions per sequence (REINFORCE group)")
+parser.add_argument("--loop-gamma", type=float, default=0.9, help="infiloop_adaptive: per-token discount of later tokens' losses in a decision's return")
+parser.add_argument("--loop-dual-lr", type=float, default=0.01, help="infiloop_adaptive: step of the pass cost (nats per pass) per unit of mean-pass excess, per optimizer step")
 parser.add_argument("--loop-layers", type=str, default="", help="Core layer slice start:end (e.g. '1:5' for 6L 1:4:1, '1:8' for 9L 1:7:1)")
 parser.add_argument("--loop-passes", type=str, default="1:5:2", help="Colon-separated sampling weights for Core passes R=1,2,3,...")
 parser.add_argument("--loop-start-frac", type=float, default=0.0, help="Curriculum fraction of target FLOPs spent at R=1 before enabling looping")
@@ -186,6 +191,8 @@ def build_model_meta(depth, dense=False):
             loop_deq_grad=args.loop_deq_grad, loop_eval_r=args.loop_eval_r,
             loop_beta_init=args.loop_beta_init, loop_decay_type=args.loop_decay_type,
             loop_mh_logspace=args.loop_mh_logspace,
+            loop_max_passes=args.loop_max_passes, loop_target_passes=args.loop_target_passes,
+            loop_rollouts=args.loop_rollouts, loop_gamma=args.loop_gamma,
         )
     config = GPTConfig(
         sequence_len=args.max_seq_len, vocab_size=vocab_size,
@@ -322,7 +329,14 @@ num_flops_per_token = model.estimate_flops()
 
 # Deterministic weighted pass pool & exact 2-phase FLOP accounting for looped models
 loop_pass_pool = []
-if args.loop_mode:
+adaptive = args.loop_mode == "infiloop_adaptive"
+if adaptive:  # per-token passes, mean held at the target; every step the same budgeted FLOPs (full backprop, rollouts)
+    assert args.loop_start_frac == 0.0 and args.loop_deq_grad == 0, "infiloop_adaptive: no curriculum, full backprop"
+    num_flops_per_token = orig_model.estimate_step_flops()
+    _f1 = _f_active = num_flops_per_token
+    _frac1 = 0.0
+    print0(f"Adaptive passes (target mean {args.loop_target_passes}, cap {args.loop_max_passes}, rollouts {args.loop_rollouts}, gamma {args.loop_gamma}): flops/tok={num_flops_per_token:.3e} (one rollout, one pass: {orig_model.estimate_flops():.3e})")
+elif args.loop_mode:
     import random as _rnd
     _w = [int(v) for v in args.loop_passes.split(":")]
     for idx_p, cnt in enumerate(_w, start=1):
@@ -544,12 +558,20 @@ while True:
         with disable_fp8(model):
             eval_m = _LoopWrap(model, 1) if (args.loop_mode and step < loop_start_step) else model
             val_bpb, val_loss = evaluate_bpb(eval_m, val_loader, eval_steps, token_bytes)
+        eval_passes = {}
+        if adaptive:  # the decisions as sampled at eval (cap --loop-max-passes)
+            acc = orig_model.loop_trunk.pop_adaptive_stats()
+            if is_ddp_initialized():
+                dist.all_reduce(acc)
+            eval_passes = {"eval/mean_passes": (acc[0] / acc[1]).item()}
+            print0(f"Step {step:05d} | Validation mean passes: {eval_passes['eval/mean_passes']:.4f}")
         print0(f"Step {step:05d} | Validation bpb: {val_bpb:.6f}")
         if val_bpb < min_val_bpb:
             min_val_bpb = val_bpb
         wandb_run.log({
             "eval/loss": val_loss,
             "eval/bpb": val_bpb,
+            **eval_passes,
             **progress,
         }, step=step)
         model.train()
@@ -623,14 +645,22 @@ while True:
             full_eval_steps = max(1, args.eval_tokens // (args.device_batch_size * args.max_seq_len * ddp_world_size))
             loop_diag = {}
             r_bpbs = {}
-            max_train_r = max(loop_pass_pool) if loop_pass_pool else 4
+            max_train_r = args.loop_max_passes if adaptive else (max(loop_pass_pool) if loop_pass_pool else 4)
             sweep_rs = (1, 2, 3, 4, 6, 8, 12, 16, 24, 32) if max_train_r >= 8 else (1, 2, 3, 4, 6, 8, 12, 16)
-            for r_test in sweep_rs:
+            for r_test in sweep_rs:  # (infiloop_adaptive: R caps each token's passes; its decisions are sampled)
                 vl = build_val_loader()
+                if adaptive:  # this R's pass counts only (not the CORE evaluation's before it)
+                    orig_model.loop_trunk.pop_adaptive_stats()
                 with disable_fp8(orig_model):
                     bpb_r, _ = evaluate_bpb(_LoopWrap(orig_model, r_test), vl, full_eval_steps, token_bytes)
                 r_bpbs[r_test] = bpb_r
                 loop_diag[f"loop/val_bpb_R{r_test}"] = bpb_r
+                if adaptive:
+                    acc = orig_model.loop_trunk.pop_adaptive_stats()
+                    if is_ddp_initialized():
+                        dist.all_reduce(acc)
+                    loop_diag[f"loop/mean_passes_R{r_test}"] = (acc[0] / acc[1]).item()
+                    print0(f"LOOP sweep | R={r_test} mean passes: {loop_diag[f'loop/mean_passes_R{r_test}']:.4f}")
                 print0(f"LOOP sweep | R={r_test} val bpb: {bpb_r:.6f}")
 
             if orig_model.loop_trunk is not None and orig_model.loop_trunk._last_beta_stats:
@@ -653,7 +683,8 @@ while True:
             loop_diag["loop/best_r"] = best_r
             loop_diag["loop/best_val_bpb"] = r_bpbs[best_r]
             print0(f"LOOP sweep | BEST R={best_r} val bpb: {r_bpbs[best_r]:.6f} (vs R=1: {r_bpbs[best_r] - r_bpbs[1]:+.6f}, vs R=2: {r_bpbs[best_r] - r_bpbs[2]:+.6f})")
-            extra_core_rs = [r for r in sorted({1, best_r}) if r != args.loop_eval_r]
+            core_r = args.loop_max_passes if adaptive else args.loop_eval_r  # the R of the CORE metric above
+            extra_core_rs = [r for r in sorted({1, best_r}) if r != core_r]
             for r_c in extra_core_rs:
                 with disable_fp8(orig_model):
                     cres = evaluate_core(_LoopWrap(orig_model, r_c), tokenizer, device, max_per_task=args.core_metric_max_per_task)
@@ -668,8 +699,12 @@ while True:
     synchronize()
     t0 = time.time()
     loss_sum = 0 # for logging: this step's loss summed over its micro-batches
+    if adaptive:  # the dual ascent reads this step's training forwards only (a CORE eval's are not read)
+        orig_model.loop_trunk.pop_adaptive_stats()
     for micro_step in range(grad_accum_steps):
-        if args.loop_mode:
+        if adaptive:
+            loss = model(x, y)
+        elif args.loop_mode:
             m_idx = step * grad_accum_steps + micro_step
             s_p = 1 if step < loop_start_step else loop_pass_pool[m_idx % len(loop_pass_pool)]
             loss = model(x, y, loop_passes=s_p, loop_deq_grad=args.loop_deq_grad)
@@ -711,6 +746,17 @@ while True:
     if is_ddp_initialized():
         dist.all_reduce(train_loss, op=dist.ReduceOp.AVG) # and over the ranks: the mean loss of the whole batch
     train_loss_f = train_loss.item() # .item() is a CPU-GPU sync point
+    adaptive_log = {}
+    if adaptive:  # the pass cost's dual ascent on this step's mean passes (all ranks, all rollouts), and its logs
+        acc = orig_model.loop_trunk.pop_adaptive_stats()
+        if is_ddp_initialized():
+            dist.all_reduce(acc)
+        mean_passes = (acc[0] / acc[1]).item()
+        lam = orig_model.loop_trunk.halt_lambda
+        lam.add_(args.loop_dual_lr * (mean_passes - args.loop_target_passes)).clamp_(min=0.0)
+        frac = (acc[2:] / acc[1]).tolist()  # share of tokens with 1..max passes
+        adaptive_log = {"loop/mean_passes": mean_passes, "loop/pass_cost": lam.item(),
+                        **{f"loop/pass_share/{p}": frac[p] for p in range(1, len(frac))}}
     synchronize()
     t1 = time.time()
     dt = t1 - t0
@@ -745,6 +791,8 @@ while True:
             if len(c) <= 512:
                 moe_log[f"router/layer_{i}/routing_hist"] = wandb.Histogram(np_histogram=(c, list(range(len(c) + 1))))
         eta_str += f" | expert load: {moe_log['router/load_min']:.2f}-{moe_log['router/load_max']:.2f} cv {moe_log['router/load_cv']:.3f}"
+    if adaptive_log:
+        eta_str += f" | passes: {adaptive_log['loop/mean_passes']:.3f} cost {adaptive_log['loop/pass_cost']:.5f}"
     print0(f"step {step:05d}/{num_iterations:05d} ({pct_done:.2f}%) | loss: {train_loss_f:.6f} | lrm: {lrm:.2f} | dt: {dt * 1000:.2f}ms | tok/sec: {tok_per_sec:,} | bf16_mfu: {mfu:.2f} | epoch: {epoch} | total time: {total_training_time/60:.2f}m{eta_str}")
     # parameter norms per optimizer group, in fp32 (the embeddings are stored in bf16); the Muon groups share "matrix"
     param_sq = {}
@@ -765,6 +813,7 @@ while True:
         "optim/muon_weight_decay": muon_weight_decay,
         "grad/norm/total": optimizer.grad_norm.item(),
         **moe_log,
+        **adaptive_log,
         "params/norm/total": math.sqrt(sum(norm ** 2 for norm in param_norms.values())),
         **{f"params/norm/{name}": norm for name, norm in param_norms.items()},
         "data/epoch": dataloader_state_dict["epoch"],

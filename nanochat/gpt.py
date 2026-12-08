@@ -12,6 +12,7 @@ Notable features:
 - Flash Attention 3 integration
 """
 
+import math
 from functools import partial
 from dataclasses import dataclass
 
@@ -25,6 +26,13 @@ from nanochat.optim import MuonAdamW
 
 # Our custom Flash Attention module that automatically uses FA3 when compatible and SDPA fallback otherwise
 from nanochat.flash_attention import flash_attn
+
+def discounted_suffix_sum(x, gamma):
+    """s[..., t] = sum_{u >= t} gamma^(u - t) x[..., u] along the last dim, truncated where gamma^k < 1e-7 (x float)."""
+    K = min(x.size(-1), max(1, int(math.ceil(math.log(1e-7) / math.log(gamma)))) if gamma > 0 else 1)
+    w = gamma ** torch.arange(K, device=x.device, dtype=x.dtype)
+    y = F.conv1d(F.pad(x.reshape(-1, 1, x.size(-1)), (0, K - 1)), w.view(1, 1, K))
+    return y.view(x.shape)
 
 @dataclass
 class GPTConfig:
@@ -60,6 +68,11 @@ class GPTConfig:
     loop_beta_init: float = 0.55    # initial pass-wise decay beta in (0, 1)
     loop_decay_type: str = "dynamic"  # dynamic | static | none
     loop_mh_logspace: bool = False  # optional log-spaced [0.30..0.96] head decay init for infiloop_mh ablation
+    # infiloop_adaptive: per-token pass count (loop_trunk.py), REINFORCE on the decisions (GPT.forward)
+    loop_max_passes: int = 16       # cap on a token's passes
+    loop_target_passes: float = 2.0  # mean passes per token the budget's dual variable holds (base_train)
+    loop_rollouts: int = 2          # samples of the decisions per sequence in training (each the others' baseline)
+    loop_gamma: float = 0.9         # discount of later tokens' losses in a decision's return
 
 
 def norm(x):
@@ -104,7 +117,7 @@ class CausalSelfAttention(nn.Module):
         self.ve_gate_channels = 12
         self.ve_gate = Linear(self.ve_gate_channels, self.n_kv_head, bias=False) if config.value_embeds and has_ve(layer_idx, config.n_layer) else None
 
-    def forward(self, x, ve, cos_sin, window_size, kv_cache):
+    def _qkv(self, x, ve, cos, sin):
         B, T, C = x.size()
 
         # Project the input to get queries, keys, and values
@@ -120,11 +133,30 @@ class CausalSelfAttention(nn.Module):
             v = v + gate.unsqueeze(-1) * ve
 
         # Apply Rotary Embeddings to queries and keys to get relative positional encoding
-        cos, sin = cos_sin
         q, k = apply_rotary_emb(q, cos, sin), apply_rotary_emb(k, cos, sin)
         q, k = norm(q), norm(k) # QK norm
         q = q * 1.2  # sharper attention (split scale between Q and K), TODO think through better
         k = k * 1.2
+        return q, k, v
+
+    def forward_gathered(self, x, rows, pos, k_buf, v_buf, block_mask, cos_sin):
+        """Attention of a gathered subset of tokens (infiloop_adaptive): x (n, C), the tokens at positions pos of rows rows,
+        sorted by (row, pos); k_buf, v_buf (R, T, H, D) every token's latest keys/values. These tokens' new keys/values
+        replace theirs, and each reads its row's keys in its window up to its position (block_mask). Returns (output (n, C), k_buf, v_buf).
+        Runs inside loop_trunk's compiled pass (uncompiled, flex attention is a slow reference implementation)."""
+        from torch.nn.attention.flex_attention import flex_attention
+        cos, sin = cos_sin
+        q, k, v = self._qkv(x.unsqueeze(0), None, cos[:, pos], sin[:, pos])  # (1, n, H, D)
+        k_buf, v_buf = k_buf.index_put((rows, pos), k[0]), v_buf.index_put((rows, pos), v[0])
+        R, T = k_buf.shape[:2]
+        y = flex_attention(q.transpose(1, 2), k_buf.view(1, R * T, self.n_kv_head, self.head_dim).transpose(1, 2),
+                           v_buf.view(1, R * T, self.n_kv_head, self.head_dim).transpose(1, 2), block_mask=block_mask,
+                           enable_gqa=self.n_head != self.n_kv_head)
+        return self.c_proj(y.transpose(1, 2).reshape(x.shape[0], -1)), k_buf, v_buf
+
+    def forward(self, x, ve, cos_sin, window_size, kv_cache, return_kv=False):
+        B, T, C = x.size()
+        q, k, v = self._qkv(x, ve, *cos_sin)
 
         # Flash Attention (FA3 or SDPA fallback)
         # window_size is (left, right) tuple: (N, 0) for causal, (-1, 0) for full context
@@ -148,7 +180,7 @@ class CausalSelfAttention(nn.Module):
         # Re-assemble the heads and project back to residual stream
         y = y.contiguous().view(B, T, -1)
         y = self.c_proj(y)
-        return y
+        return (y, k, v) if return_kv else y
 
 
 class MLP(nn.Module):
@@ -216,6 +248,10 @@ class AttnResAttention(CausalSelfAttention):
 
     def forward(self, x, ves, cos_sin, kv_cache):
         return super().forward(x, ves.get(self.layer_idx), cos_sin, self.window_size, kv_cache)
+
+    def forward_kv(self, x, ves, cos_sin):
+        """The output and this pass's keys/values (B, T, H, D), for infiloop_adaptive's later passes."""
+        return super().forward(x, ves.get(self.layer_idx), cos_sin, self.window_size, None, return_kv=True)
 
 
 class AttnResMLP(MLP):
@@ -442,8 +478,10 @@ class GPT(nn.Module):
         return num_flops_per_token
 
     def estimate_step_flops(self, passes: int = 1, deq_grad: int = 0) -> int:
-        """Exact training FLOPs/token (fwd + bwd) for a looped step with given passes and truncation."""
-        if self.loop_trunk is None or passes == 1:
+        """Exact training FLOPs/token (fwd + bwd) for a looped step with given passes and truncation.
+        infiloop_adaptive: the budgeted mean pass count, Prelude and pass 1 once, the rest per rollout, full backprop."""
+        adaptive = self.loop_trunk is not None and self.loop_trunk._is_adaptive
+        if self.loop_trunk is None or (passes == 1 and not adaptive):
             return self.estimate_flops()
         c = self.config
         h, q, t = c.n_head, c.n_embd // c.n_head, c.sequence_len
@@ -462,6 +500,9 @@ class GPT(nn.Module):
         core_fwd = sum(_layer_fwd(i) for i in range(s, e))
         coda_fwd = sum(_layer_fwd(i) for i in range(e, c.n_layer))
         head_fwd = 2 * (self.lm_head.weight.numel() + self.smear_gate.weight.numel())
+        if adaptive:
+            fwd = pre_fwd + core_fwd + c.loop_rollouts * ((c.loop_target_passes - 1) * core_fwd + coda_fwd + head_fwd)
+            return int(round(3 * fwd))
         bwd_r = min(passes, deq_grad) if (deq_grad > 0 and passes > 1) else passes
         fwd_total = pre_fwd + passes * core_fwd + coda_fwd + head_fwd
         bwd_total = 2 * (pre_fwd + bwd_r * core_fwd + coda_fwd + head_fwd)
@@ -627,6 +668,26 @@ class GPT(nn.Module):
             group["initial_lr"] = group["lr"]
         return optimizer
 
+    def _adaptive_loss(self, logits, targets, loss_reduction):
+        """infiloop_adaptive training loss over the rollouts' (G * B, T) logits: the LM loss (mean over every rollout's
+        tokens) plus a REINFORCE surrogate for the pass decisions whose value is zero, so the returned value is the LM
+        loss. A token's step cost is its loss plus halt_lambda per pass it ran; the return of its decisions is its own
+        and every later token's step cost, discounted by loop_gamma per token; the baseline of a rollout is the mean
+        return of the other rollouts at the same token (independent of its decisions: an unbiased group baseline)."""
+        assert loss_reduction == 'mean', "infiloop_adaptive training returns the mean loss"
+        aux = self.loop_trunk._adaptive_aux
+        G, B, T = aux["logp"].shape
+        assert G >= 2, "infiloop_adaptive training needs loop_rollouts >= 2 (the group baseline)"
+        lt = F.cross_entropy(logits.view(-1, logits.size(-1)), targets.reshape(-1), ignore_index=-1, reduction='none').view(G, B, T)
+        valid = (targets.view(G, B, T) >= 0).float()
+        n = valid.sum()
+        lm = (lt * valid).sum() / n
+        step_cost = (lt.detach() + self.loop_trunk.halt_lambda * aux["passes"]) * valid
+        ret = discounted_suffix_sum(step_cost, self.config.loop_gamma)
+        adv = ret - (ret.sum(0, keepdim=True) - ret) / (G - 1)
+        pg = (adv * aux["logp"] * valid).sum() / n
+        return lm + (pg - pg.detach())
+
     def forward(self, idx, targets=None, kv_cache=None, loss_reduction='mean', logit_positions=None, loop_passes=None, loop_deq_grad=None):
         # logit_positions: compute the logits (and the loss) only at these sequence positions, e.g. a slice or an index tensor.
         # The logits are B x T x vocab in fp32, so an eval that scores a few tokens per row can skip the rest. None = all.
@@ -667,7 +728,12 @@ class GPT(nn.Module):
         # Forward the trunk of the Transformer
         if self.config.attn_res:
             ves = {int(i): ve(idx).to(x.dtype) for i, ve in self.value_embeds.items()}
-            if self.loop_trunk is not None:
+            if self.loop_trunk is not None and self.loop_trunk._is_adaptive:
+                passes = self.config.loop_max_passes if loop_passes is None else loop_passes
+                G = self.config.loop_rollouts if (self.training and targets is not None) else 1
+                x = self.loop_trunk(self.transformer.h, x, ves, cos_sin, kv_cache, passes=passes, rollouts=G)
+                targets = None if targets is None else targets.repeat(G, 1)
+            elif self.loop_trunk is not None:
                 passes = self.config.loop_eval_r if loop_passes is None else loop_passes
                 deq_g = self.config.loop_deq_grad if loop_deq_grad is None else loop_deq_grad
                 x = self.loop_trunk(self.transformer.h, x, ves, cos_sin, kv_cache, passes=passes, deq_grad=deq_g)
@@ -699,6 +765,8 @@ class GPT(nn.Module):
         logits = logits.float() # switch to fp32 for logit softcap and loss computation
         logits = softcap * torch.tanh(logits / softcap) # squash the logits
 
+        if targets is not None and self.loop_trunk is not None and self.loop_trunk._is_adaptive and self.training:
+            return self._adaptive_loss(logits, targets, loss_reduction)
         if targets is not None:
             # training: given the targets, compute and return the loss
             # TODO experiment with chunked cross-entropy?
