@@ -60,7 +60,13 @@ parser.add_argument("--window-pattern", type=str, default="SSSL", help="sliding 
 parser.add_argument("--attn-res", action="store_true", help="Attention Residuals: every sublayer reads a softmax-over-depth mixture of all earlier outputs instead of a residual stream")
 parser.add_argument("--value-embeds", action=argparse.BooleanOptionalAction, default=False, help="value embeddings (ResFormer): a gated token embedding added to the values of alternating layers")
 # Looped Attention Residuals (InfiLoop)
-parser.add_argument("--loop-mode", type=str, default="", choices=["", "infiloop_salpha_rot", "infiloop_rot", "infiloop_mh", "infiloop_gated", "cross_gated", "infiloop_gs"], help="Looped AttnRes trunk mode (empty = disabled)")
+parser.add_argument("--loop-mode", type=str, default="", choices=["", "infiloop_salpha_rot", "infiloop_rot", "infiloop_mh", "infiloop_gated", "cross_gated", "infiloop_gs", "infiloop_rl"], help="Looped AttnRes trunk mode (empty = disabled)")
+parser.add_argument("--loop-min-passes", type=int, default=0, choices=[0, 1], help="infiloop_rl: 0 = allow Prelude->Coda skip; 1 = every token runs pass 1")
+parser.add_argument("--loop-max-passes", type=int, default=16, help="infiloop_rl: per-token Core pass cap")
+parser.add_argument("--loop-target-passes", type=float, default=1.0, help="infiloop_rl: equality-constrained target mean Core passes per token")
+parser.add_argument("--loop-gamma", type=float, default=0.95, help="infiloop_rl: per-token discount factor in REINFORCE return")
+parser.add_argument("--loop-dual-lr", type=float, default=0.02, help="infiloop_rl: step size for signed equality dual ascent on pass cost")
+parser.add_argument("--loop-aux-direct", type=float, default=0.0, help="infiloop_rl: optional aux CE weight on detached-Prelude direct path (for min_passes=1)")
 parser.add_argument("--loop-layers", type=str, default="", help="Core layer slice start:end (e.g. '1:5' for 6L 1:4:1, '1:8' for 9L 1:7:1)")
 parser.add_argument("--loop-passes", type=str, default="1:5:2", help="Colon-separated sampling weights for Core passes R=1,2,3,...")
 parser.add_argument("--loop-start-frac", type=float, default=0.0, help="Curriculum fraction of target FLOPs spent at R=1 before enabling looping")
@@ -160,11 +166,12 @@ print0(f"Vocab size: {vocab_size:,}")
 # -----------------------------------------------------------------------------
 # Initialize the Model
 
-def build_model_meta(depth, dense=False):
+def build_model_meta(depth, dense=False, aspect_ratio=None):
     """Build a model on meta device for a given depth (shapes/dtypes only, no data). dense: with the dense MLP whatever the flags."""
     # Model dim is nudged up to nearest multiple of head_dim for clean division
     # (FA3 requires head_dim divisible by 8, and this guarantees head_dim == args.head_dim exactly)
-    base_dim = depth * args.aspect_ratio
+    ar = args.aspect_ratio if aspect_ratio is None else aspect_ratio
+    base_dim = depth * ar
     model_dim = ((base_dim + args.head_dim - 1) // args.head_dim) * args.head_dim
     num_heads = model_dim // args.head_dim
     mlp = dict(shared_intermediate_size=4 * model_dim) # the dense MLP
@@ -186,6 +193,9 @@ def build_model_meta(depth, dense=False):
             loop_deq_grad=args.loop_deq_grad, loop_eval_r=args.loop_eval_r,
             loop_beta_init=args.loop_beta_init, loop_decay_type=args.loop_decay_type,
             loop_mh_logspace=args.loop_mh_logspace,
+            loop_min_passes=args.loop_min_passes, loop_max_passes=args.loop_max_passes,
+            loop_target_passes=args.loop_target_passes, loop_gamma=args.loop_gamma,
+            loop_aux_direct=args.loop_aux_direct,
         )
     config = GPTConfig(
         sequence_len=args.max_seq_len, vocab_size=vocab_size,
@@ -322,7 +332,14 @@ num_flops_per_token = model.estimate_flops()
 
 # Deterministic weighted pass pool & exact 2-phase FLOP accounting for looped models
 loop_pass_pool = []
-if args.loop_mode:
+is_rl = args.loop_mode == "infiloop_rl"
+if is_rl:
+    assert args.loop_start_frac == 0.0 and args.loop_deq_grad == 0, "infiloop_rl uses full backprop and no curriculum"
+    num_flops_per_token = orig_model.estimate_step_flops()
+    _f1 = _f_active = num_flops_per_token
+    _frac1 = 0.0
+    print0(f"Direct-path RL adaptive loop (min={args.loop_min_passes}, target={args.loop_target_passes}, max={args.loop_max_passes}, gamma={args.loop_gamma}, aux_direct={args.loop_aux_direct}): flops/tok={num_flops_per_token:.3e} (1-pass: {orig_model.estimate_flops():.3e})")
+elif args.loop_mode:
     import random as _rnd
     _w = [int(v) for v in args.loop_passes.split(":")]
     for idx_p, cnt in enumerate(_w, start=1):
@@ -351,8 +368,8 @@ def get_scaling_params(m):
 num_scaling_params = get_scaling_params(model)
 target_tokens = int(args.target_param_data_ratio * num_scaling_params) # optimal tokens for the model we are about to train
 
-# Our reference model is d12, this is where a lot of hyperparameters are tuned and then transfered to higher depths (muP style)
-d12_ref = build_model_meta(12, dense=True) # creates the model on meta device (the dense d12 whatever the flags)
+# Our reference model is d12 (D=768), this is where a lot of hyperparameters are tuned and then transfered (muP style)
+d12_ref = build_model_meta(12, dense=True, aspect_ratio=64) # creates the canonical dense d12 (D=768) reference model
 D_REF = args.target_param_data_ratio * get_scaling_params(d12_ref) # compute-optimal d12 training horizon in tokens (measured empirically)
 B_REF = 2**19 # optimal batch size at d12 ~= 524,288 tokens (measured empirically)
 
@@ -541,15 +558,26 @@ while True:
         model.eval()
         val_loader = build_val_loader()
         eval_steps = args.eval_tokens // (args.device_batch_size * args.max_seq_len * ddp_world_size)
+        if is_rl:
+            orig_model.loop_trunk.pop_rl_stats()
         with disable_fp8(model):
-            eval_m = _LoopWrap(model, 1) if (args.loop_mode and step < loop_start_step) else model
+            eval_m = _LoopWrap(model, 1) if (args.loop_mode and not is_rl and step < loop_start_step) else model
             val_bpb, val_loss = evaluate_bpb(eval_m, val_loader, eval_steps, token_bytes)
+        eval_extra = {}
+        if is_rl:
+            acc = orig_model.loop_trunk.pop_rl_stats()
+            if acc is not None:
+                if is_ddp_initialized():
+                    dist.all_reduce(acc)
+                eval_extra["eval/mean_passes"] = (acc[0] / acc[1]).item()
+                print0(f"Step {step:05d} | Validation mean passes: {eval_extra['eval/mean_passes']:.4f}")
         print0(f"Step {step:05d} | Validation bpb: {val_bpb:.6f}")
         if val_bpb < min_val_bpb:
             min_val_bpb = val_bpb
         wandb_run.log({
             "eval/loss": val_loss,
             "eval/bpb": val_bpb,
+            **eval_extra,
             **progress,
         }, step=step)
         model.train()
@@ -623,15 +651,28 @@ while True:
             full_eval_steps = max(1, args.eval_tokens // (args.device_batch_size * args.max_seq_len * ddp_world_size))
             loop_diag = {}
             r_bpbs = {}
-            max_train_r = max(loop_pass_pool) if loop_pass_pool else 4
-            sweep_rs = (1, 2, 3, 4, 6, 8, 12, 16, 24, 32) if max_train_r >= 8 else (1, 2, 3, 4, 6, 8, 12, 16)
+            max_train_r = args.loop_max_passes if is_rl else (max(loop_pass_pool) if loop_pass_pool else 4)
+            sweep_rs = (0, 1, 2, 3, 4, 6, 8, 12, 16) if is_rl else ((1, 2, 3, 4, 6, 8, 12, 16, 24, 32) if max_train_r >= 8 else (1, 2, 3, 4, 6, 8, 12, 16))
             for r_test in sweep_rs:
                 vl = build_val_loader()
+                if is_rl:
+                    orig_model.loop_trunk.pop_rl_stats()
                 with disable_fp8(orig_model):
                     bpb_r, _ = evaluate_bpb(_LoopWrap(orig_model, r_test), vl, full_eval_steps, token_bytes)
                 r_bpbs[r_test] = bpb_r
                 loop_diag[f"loop/val_bpb_R{r_test}"] = bpb_r
-                print0(f"LOOP sweep | R={r_test} val bpb: {bpb_r:.6f}")
+                if is_rl:
+                    acc = orig_model.loop_trunk.pop_rl_stats()
+                    if acc is not None:
+                        if is_ddp_initialized():
+                            dist.all_reduce(acc)
+                        mp_r = (acc[0] / acc[1]).item()
+                        loop_diag[f"loop/mean_passes_R{r_test}"] = mp_r
+                        print0(f"LOOP sweep | R={r_test} val bpb: {bpb_r:.6f} (mean passes: {mp_r:.4f})")
+                    else:
+                        print0(f"LOOP sweep | R={r_test} val bpb: {bpb_r:.6f}")
+                else:
+                    print0(f"LOOP sweep | R={r_test} val bpb: {bpb_r:.6f}")
 
             if orig_model.loop_trunk is not None and orig_model.loop_trunk._last_beta_stats:
                 stats_str = " | ".join(
@@ -652,8 +693,11 @@ while True:
             best_r = min(r_bpbs, key=r_bpbs.get)
             loop_diag["loop/best_r"] = best_r
             loop_diag["loop/best_val_bpb"] = r_bpbs[best_r]
-            print0(f"LOOP sweep | BEST R={best_r} val bpb: {r_bpbs[best_r]:.6f} (vs R=1: {r_bpbs[best_r] - r_bpbs[1]:+.6f}, vs R=2: {r_bpbs[best_r] - r_bpbs[2]:+.6f})")
-            extra_core_rs = [r for r in sorted({1, best_r}) if r != args.loop_eval_r]
+            ref_str = f"vs R=0: {r_bpbs[best_r] - r_bpbs[0]:+.6f}, " if 0 in r_bpbs else ""
+            print0(f"LOOP sweep | BEST R={best_r} val bpb: {r_bpbs[best_r]:.6f} ({ref_str}vs R=1: {r_bpbs[best_r] - r_bpbs[1]:+.6f}, vs R=2: {r_bpbs[best_r] - r_bpbs[2]:+.6f})")
+            default_core_r = args.loop_max_passes if is_rl else args.loop_eval_r
+            target_core_rs = {0, 1, best_r} if is_rl else {1, best_r}
+            extra_core_rs = [r for r in sorted(target_core_rs) if r != default_core_r]
             for r_c in extra_core_rs:
                 with disable_fp8(orig_model):
                     cres = evaluate_core(_LoopWrap(orig_model, r_c), tokenizer, device, max_per_task=args.core_metric_max_per_task)
@@ -668,8 +712,12 @@ while True:
     synchronize()
     t0 = time.time()
     loss_sum = 0 # for logging: this step's loss summed over its micro-batches
+    if is_rl:
+        orig_model.loop_trunk.pop_rl_stats()
     for micro_step in range(grad_accum_steps):
-        if args.loop_mode:
+        if is_rl:
+            loss = model(x, y)
+        elif args.loop_mode:
             m_idx = step * grad_accum_steps + micro_step
             s_p = 1 if step < loop_start_step else loop_pass_pool[m_idx % len(loop_pass_pool)]
             loss = model(x, y, loop_passes=s_p, loop_deq_grad=args.loop_deq_grad)
@@ -711,6 +759,25 @@ while True:
     if is_ddp_initialized():
         dist.all_reduce(train_loss, op=dist.ReduceOp.AVG) # and over the ranks: the mean loss of the whole batch
     train_loss_f = train_loss.item() # .item() is a CPU-GPU sync point
+    rl_log = {}
+    if is_rl:
+        acc = orig_model.loop_trunk.pop_rl_stats()
+        if acc is not None:
+            if is_ddp_initialized():
+                dist.all_reduce(acc)
+            mean_passes = (acc[0] / acc[1]).item()
+            lam = orig_model.loop_trunk.halt_lambda
+            # Signed equality dual ascent: enforces E[passes] == target_passes without collapse
+            lam.add_(args.loop_dual_lr * (mean_passes - args.loop_target_passes)).clamp_(-2.0, 2.0)
+            frac = (acc[2:] / acc[1]).tolist()
+            dg = getattr(orig_model.loop_trunk, "_last_direct_gain", None)
+            dg_val = dg.item() if dg is not None else 0.0
+            rl_log = {
+                "loop/mean_passes": mean_passes,
+                "loop/pass_cost": lam.item(),
+                "loop/direct_gain_nats": dg_val,
+                **{f"loop/pass_share/{p}": frac[p] for p in range(len(frac))},
+            }
     synchronize()
     t1 = time.time()
     dt = t1 - t0
@@ -745,6 +812,8 @@ while True:
             if len(c) <= 512:
                 moe_log[f"router/layer_{i}/routing_hist"] = wandb.Histogram(np_histogram=(c, list(range(len(c) + 1))))
         eta_str += f" | expert load: {moe_log['router/load_min']:.2f}-{moe_log['router/load_max']:.2f} cv {moe_log['router/load_cv']:.3f}"
+    if rl_log:
+        eta_str += f" | passes: {rl_log['loop/mean_passes']:.3f} cost {rl_log['loop/pass_cost']:+.4f} gain {rl_log['loop/direct_gain_nats']:+.4f} p0:{rl_log.get('loop/pass_share/0', 0.0):.2f}"
     print0(f"step {step:05d}/{num_iterations:05d} ({pct_done:.2f}%) | loss: {train_loss_f:.6f} | lrm: {lrm:.2f} | dt: {dt * 1000:.2f}ms | tok/sec: {tok_per_sec:,} | bf16_mfu: {mfu:.2f} | epoch: {epoch} | total time: {total_training_time/60:.2f}m{eta_str}")
     # parameter norms per optimizer group, in fp32 (the embeddings are stored in bf16); the Muon groups share "matrix"
     param_sq = {}
@@ -765,6 +834,7 @@ while True:
         "optim/muon_weight_decay": muon_weight_decay,
         "grad/norm/total": optimizer.grad_norm.item(),
         **moe_log,
+        **rl_log,
         "params/norm/total": math.sqrt(sum(norm ** 2 for norm in param_norms.values())),
         **{f"params/norm/{name}": norm for name, norm in param_norms.items()},
         "data/epoch": dataloader_state_dict["epoch"],

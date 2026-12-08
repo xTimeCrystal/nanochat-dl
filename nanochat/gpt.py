@@ -14,6 +14,7 @@ Notable features:
 
 from functools import partial
 from dataclasses import dataclass
+import math
 
 import torch
 import torch.nn as nn
@@ -60,6 +61,12 @@ class GPTConfig:
     loop_beta_init: float = 0.55    # initial pass-wise decay beta in (0, 1)
     loop_decay_type: str = "dynamic"  # dynamic | static | none
     loop_mh_logspace: bool = False  # optional log-spaced [0.30..0.96] head decay init for infiloop_mh ablation
+    # Direct-path REINFORCE adaptive looping (nanochat/adaptive_rl.py, loop_mode == "infiloop_rl")
+    loop_min_passes: int = 0        # 0 = allow Prelude->Coda direct skip; 1 = every token runs pass 1
+    loop_max_passes: int = 16       # per-token Core pass cap
+    loop_target_passes: float = 1.0 # equality-constrained target mean passes per token
+    loop_gamma: float = 0.95        # time discount of future tokens' relative losses in REINFORCE return
+    loop_aux_direct: float = 0.0    # optional auxiliary CE weight on detached-Prelude direct path (for min_passes=1)
 
 
 def norm(x):
@@ -104,7 +111,7 @@ class CausalSelfAttention(nn.Module):
         self.ve_gate_channels = 12
         self.ve_gate = Linear(self.ve_gate_channels, self.n_kv_head, bias=False) if config.value_embeds and has_ve(layer_idx, config.n_layer) else None
 
-    def forward(self, x, ve, cos_sin, window_size, kv_cache):
+    def _qkv(self, x, ve, cos, sin):
         B, T, C = x.size()
 
         # Project the input to get queries, keys, and values
@@ -120,11 +127,32 @@ class CausalSelfAttention(nn.Module):
             v = v + gate.unsqueeze(-1) * ve
 
         # Apply Rotary Embeddings to queries and keys to get relative positional encoding
-        cos, sin = cos_sin
         q, k = apply_rotary_emb(q, cos, sin), apply_rotary_emb(k, cos, sin)
         q, k = norm(q), norm(k) # QK norm
         q = q * 1.2  # sharper attention (split scale between Q and K), TODO think through better
         k = k * 1.2
+        return q, k, v
+
+    def forward_gathered(self, x, rows, pos, k_buf, v_buf, block_mask, cos_sin):
+        """Gathered causal self-attention with carried KV cache for active looping tokens (infiloop_rl)."""
+        from torch.nn.attention.flex_attention import flex_attention
+        cos, sin = cos_sin
+        q, k, v = self._qkv(x.unsqueeze(0), None, cos[:, pos], sin[:, pos])  # (1, n, H, D)
+        k_buf = k_buf.index_put((rows, pos), k[0])
+        v_buf = v_buf.index_put((rows, pos), v[0])
+        R, Tp = k_buf.shape[:2]
+        y = flex_attention(
+            q.transpose(1, 2),
+            k_buf.view(1, R * Tp, self.n_kv_head, self.head_dim).transpose(1, 2),
+            v_buf.view(1, R * Tp, self.n_kv_head, self.head_dim).transpose(1, 2),
+            block_mask=block_mask,
+            enable_gqa=self.n_head != self.n_kv_head,
+        )
+        return self.c_proj(y.transpose(1, 2).reshape(x.shape[0], -1)), k_buf, v_buf
+
+    def forward(self, x, ve, cos_sin, window_size, kv_cache, return_kv=False):
+        B, T, C = x.size()
+        q, k, v = self._qkv(x, ve, *cos_sin)
 
         # Flash Attention (FA3 or SDPA fallback)
         # window_size is (left, right) tuple: (N, 0) for causal, (-1, 0) for full context
@@ -148,7 +176,7 @@ class CausalSelfAttention(nn.Module):
         # Re-assemble the heads and project back to residual stream
         y = y.contiguous().view(B, T, -1)
         y = self.c_proj(y)
-        return y
+        return (y, k, v) if return_kv else y
 
 
 class MLP(nn.Module):
@@ -217,6 +245,9 @@ class AttnResAttention(CausalSelfAttention):
     def forward(self, x, ves, cos_sin, kv_cache):
         return super().forward(x, ves.get(self.layer_idx), cos_sin, self.window_size, kv_cache)
 
+    def forward_kv(self, x, ves, cos_sin):
+        return super().forward(x, ves.get(self.layer_idx), cos_sin, self.window_size, None, return_kv=True)
+
 
 class AttnResMLP(MLP):
     """A layer's MLP as an AttnRes block."""
@@ -252,7 +283,11 @@ class GPT(nn.Module):
             "h": h,
         })
         self.lm_head = Linear(config.n_embd, padded_vocab_size, bias=False)
-        if config.loop_mode:
+        if config.loop_mode == "infiloop_rl":
+            assert config.attn_res, "--loop-mode requires --attn-res"
+            from nanochat.adaptive_rl import AdaptiveDirectRLTrunk
+            self.loop_trunk = AdaptiveDirectRLTrunk(config)
+        elif config.loop_mode:
             assert config.attn_res, "--loop-mode requires --attn-res"
             from nanochat.loop_trunk import LoopedAttnResTrunk
             self.loop_trunk = LoopedAttnResTrunk(config)
@@ -443,7 +478,8 @@ class GPT(nn.Module):
 
     def estimate_step_flops(self, passes: int = 1, deq_grad: int = 0) -> int:
         """Exact training FLOPs/token (fwd + bwd) for a looped step with given passes and truncation."""
-        if self.loop_trunk is None or passes == 1:
+        is_rl = self.loop_trunk is not None and getattr(self.loop_trunk, "_is_rl", False)
+        if self.loop_trunk is None or (passes == 1 and not is_rl):
             return self.estimate_flops()
         c = self.config
         h, q, t = c.n_head, c.n_embd // c.n_head, c.sequence_len
@@ -462,6 +498,11 @@ class GPT(nn.Module):
         core_fwd = sum(_layer_fwd(i) for i in range(s, e))
         coda_fwd = sum(_layer_fwd(i) for i in range(e, c.n_layer))
         head_fwd = 2 * (self.lm_head.weight.numel() + self.smear_gate.weight.numel())
+        if is_rl:
+            # G=1 adaptive trajectory (full backprop) + Prelude->Coda direct-path baseline (no_grad fwd, or fwd+bwd if aux_direct > 0)
+            main_fwd = pre_fwd + c.loop_target_passes * core_fwd + coda_fwd + head_fwd
+            base_flops = (3 if c.loop_aux_direct > 0.0 else 1) * (coda_fwd + head_fwd)
+            return int(round(3 * main_fwd + base_flops))
         bwd_r = min(passes, deq_grad) if (deq_grad > 0 and passes > 1) else passes
         fwd_total = pre_fwd + passes * core_fwd + coda_fwd + head_fwd
         bwd_total = 2 * (pre_fwd + bwd_r * core_fwd + coda_fwd + head_fwd)
@@ -627,6 +668,45 @@ class GPT(nn.Module):
             group["initial_lr"] = group["lr"]
         return optimizer
 
+    def _adaptive_rl_loss(self, logits, targets, loss_reduction, softcap=15):
+        """Direct-path baseline REINFORCE loss (Dauncey & Wattenhofer style):
+        reward = (L_direct - L_final) - halt_lambda * passes, time-discounted by loop_gamma."""
+        from nanochat.adaptive_rl import discounted_suffix_sum
+        assert loss_reduction == 'mean', "infiloop_rl training requires loss_reduction='mean'"
+        aux = self.loop_trunk._rl_aux
+        B, T, V = logits.shape
+        lt = F.cross_entropy(logits.view(-1, V), targets.reshape(-1), ignore_index=-1, reduction='none').view(B, T)
+        valid = (targets >= 0).float()
+        n = valid.sum().clamp(min=1.0)
+        lm = (lt * valid).sum() / n
+
+        direct_h = aux["direct_hidden"]
+        if self.config.loop_aux_direct > 0.0:
+            logits_dir = self.lm_head(direct_h)[..., :V].float()
+            logits_dir = softcap * torch.tanh(logits_dir / softcap)
+            lt_dir = F.cross_entropy(logits_dir.view(-1, V), targets.reshape(-1), ignore_index=-1, reduction='none').view(B, T)
+        else:
+            with torch.no_grad():
+                logits_dir = self.lm_head(direct_h)[..., :V].float()
+                logits_dir = softcap * torch.tanh(logits_dir / softcap)
+                lt_dir = F.cross_entropy(logits_dir.view(-1, V), targets.reshape(-1), ignore_index=-1, reduction='none').view(B, T)
+
+        with torch.no_grad():
+            direct_gain = ((lt_dir.detach() - lt.detach()) * valid).sum() / n
+            object.__setattr__(self.loop_trunk, "_last_direct_gain", direct_gain.detach())
+
+        gamma = self.config.loop_gamma
+        step_cost = ((lt.detach() - lt_dir.detach()) + self.loop_trunk.halt_lambda * aux["passes"]) * valid
+        ret = discounted_suffix_sum(step_cost, gamma)
+        scale = math.sqrt(max(1e-4, 1.0 - gamma * gamma))
+        ret_mean = (ret * valid).sum() / n
+        adv = (ret - ret_mean) * scale
+        pg = (adv.detach() * aux["logp"] * valid).sum() / n
+        total_loss = lm + (pg - pg.detach())
+        if self.config.loop_aux_direct > 0.0:
+            total_loss = total_loss + self.config.loop_aux_direct * ((lt_dir * valid).sum() / n)
+        return total_loss
+
     def forward(self, idx, targets=None, kv_cache=None, loss_reduction='mean', logit_positions=None, loop_passes=None, loop_deq_grad=None):
         # logit_positions: compute the logits (and the loss) only at these sequence positions, e.g. a slice or an index tensor.
         # The logits are B x T x vocab in fp32, so an eval that scores a few tokens per row can skip the rest. None = all.
@@ -667,7 +747,10 @@ class GPT(nn.Module):
         # Forward the trunk of the Transformer
         if self.config.attn_res:
             ves = {int(i): ve(idx).to(x.dtype) for i, ve in self.value_embeds.items()}
-            if self.loop_trunk is not None:
+            if self.loop_trunk is not None and getattr(self.loop_trunk, "_is_rl", False):
+                passes = self.config.loop_max_passes if loop_passes is None else loop_passes
+                x = self.loop_trunk(self.transformer.h, x, ves, cos_sin, kv_cache, passes=passes)
+            elif self.loop_trunk is not None:
                 passes = self.config.loop_eval_r if loop_passes is None else loop_passes
                 deq_g = self.config.loop_deq_grad if loop_deq_grad is None else loop_deq_grad
                 x = self.loop_trunk(self.transformer.h, x, ves, cos_sin, kv_cache, passes=passes, deq_grad=deq_g)
@@ -699,6 +782,8 @@ class GPT(nn.Module):
         logits = logits.float() # switch to fp32 for logit softcap and loss computation
         logits = softcap * torch.tanh(logits / softcap) # squash the logits
 
+        if targets is not None and self.loop_trunk is not None and getattr(self.loop_trunk, "_is_rl", False) and self.training:
+            return self._adaptive_rl_loss(logits, targets, loss_reduction, softcap=softcap)
         if targets is not None:
             # training: given the targets, compute and return the loss
             # TODO experiment with chunked cross-entropy?
