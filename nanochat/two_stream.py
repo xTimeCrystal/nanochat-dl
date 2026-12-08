@@ -2,9 +2,9 @@
 
 Splits sublayer writes and depth reads across two streams (e.g. an additive stream
 paired with an AttnRes softmax bank, or two separate AttnRes banks), optionally letting
-one stream dynamically query the other's bank.
+one stream dynamically query the other's bank or giving Attention V a separate depth read.
 
-Supported modes (`two_stream_mode`):
+Round 1 modes:
   - mlp_add_attn_ar      : additive token stream t = e + sum(u^m); static AttnRes over Attn outputs {a^m}
   - attn_add_mlp_ar      : flipped — additive context stream c = sum(a^m); static AttnRes over {e, u^m}
   - mlp_add_dynq_attn_ar : additive token stream t dynamically queries Attn bank: q = w + P(norm(t))/sqrt(D)
@@ -14,6 +14,15 @@ Supported modes (`two_stream_mode`):
   - soft_token_attn_ar   : token stream t = e + sum(u^m) + sum(tanh(gamma_l) * a^m) + static AttnRes({a^m})
   - dual_ar_split        : two separate static AttnRes banks, one over {e, u^m} and one over {a^m}
   - dual_ar_crossq       : two AttnRes banks; token-bank read r_U dynamically queries Attn bank {a^m}
+
+Round 2 modes (zero / <0.4% FLOPs, scale-balanced & RD-AttnRes value-path):
+  - dual_ar_gated        : dual_ar_split + learned per-read balance scalar: rms_norm(r_U + exp(g_s) * r_A)
+  - dual_ar_crossq_lr32  : dual_ar_crossq with rank-32 low-rank dynamic cross-query (16x cheaper than D x D)
+  - rms_mlp_add_attn_ar  : RMSNorm-balanced mlp_add_attn_ar: rms_norm(rms_norm(t) + exp(g_s) * r_A)
+  - rms_attn_add_mlp_ar  : RMSNorm-balanced attn_add_mlp_ar: rms_norm(r_U + exp(g_s) * c / sqrt(rms(c)^2 + 1))
+  - rms_delta_ar         : RMSNorm-balanced Delta AttnRes: rms_norm(rms_norm(s) + exp(g_s) * r)
+  - attn_res_rd_val      : RD-AttnRes — full AttnRes bank with a separate static depth-read for Attention W_V
+  - dual_ar_rd_val       : dual_ar_split with a separate static depth-read for Attention W_V (over {e, u} + {a})
 """
 
 import math
@@ -24,6 +33,7 @@ import torch.nn.functional as F
 
 
 TWO_STREAM_MODES = (
+    # Round 1
     "mlp_add_attn_ar",
     "attn_add_mlp_ar",
     "mlp_add_dynq_attn_ar",
@@ -33,11 +43,25 @@ TWO_STREAM_MODES = (
     "soft_token_attn_ar",
     "dual_ar_split",
     "dual_ar_crossq",
+    # Round 2
+    "dual_ar_gated",
+    "dual_ar_crossq_lr32",
+    "rms_mlp_add_attn_ar",
+    "rms_attn_add_mlp_ar",
+    "rms_delta_ar",
+    "attn_res_rd_val",
+    "dual_ar_rd_val",
 )
 
 
 def _rms_norm(x: torch.Tensor) -> torch.Tensor:
     return F.rms_norm(x, (x.size(-1),), eps=1e-6)
+
+
+def _soft_unit_norm(x: torch.Tensor) -> torch.Tensor:
+    """Smoothly bounds rms(x) to <= 1 while remaining exact 0 when x == 0 (safe for zero-init c_proj)."""
+    ms = x.float().square().mean(dim=-1, keepdim=True)
+    return (x.float() * torch.rsqrt(ms + 1.0)).to(x.dtype)
 
 
 def _ar_read_static(bank_v: list[torch.Tensor], bank_k: list[torch.Tensor], w: torch.Tensor) -> torch.Tensor:
@@ -68,12 +92,7 @@ def _ar_read_dyn(bank_v: list[torch.Tensor], bank_k: list[torch.Tensor], q: torc
 
 
 class TwoStreamBackbone(nn.Module):
-    """Drop-in replacement for AttnResBackbone implementing asymmetric 2-stream residual modes.
-
-    Exposes `.blocks` (2*n_layer sublayers alternating AttnResAttention, AttnResMLP),
-    `.init_weights()`, `.attn_res_params()`, and `.gate_params()` so GPT optimizer/FLOP/param
-    accounting works cleanly without any dead/unused parameters.
-    """
+    """Drop-in replacement for AttnResBackbone implementing asymmetric 2-stream residual modes."""
 
     def __init__(self, blocks: nn.ModuleList, model_dim: int, mode: str, linear_cls):
         super().__init__()
@@ -86,73 +105,117 @@ class TwoStreamBackbone(nn.Module):
         self.inv_sqrt_d = 1.0 / math.sqrt(model_dim)
         n_reads = len(blocks) + 1  # s = 0..2L-1 before each sublayer, plus s = 2L final readout
 
-        # Determine exact number of >=2-slot bank reads so ZERO parameters ever get dead gradients.
-        # Slot counts at read index s (0 = before Attn_0, 1 = before MLP_0, 2 = before Attn_1, ...):
-        #   a_bank: len = (s + 1) // 2  -> >= 2 for s >= 3  (count = 2L - 2)
-        #   u_bank: len = 1 + s // 2    -> >= 2 for s >= 2  (count = 2L - 1)
-        #   o_bank: len = s             -> >= 2 for s >= 2  (count = 2L - 1)
-        #   all_bank (with e): len = s+1 -> >= 2 for s >= 1 (count = 2L)
-        if mode in ("mlp_add_attn_ar", "mlp_add_dynq_attn_ar", "soft_token_attn_ar"):
+        # Exact counts of >=2-slot bank reads so ZERO parameters ever get dead gradients.
+        n_q_primary = 0
+        n_q_secondary = 0
+        n_q_val_a = 0
+        n_q_val_b = 0
+        n_bal_gates = 0
+
+        if mode in ("mlp_add_attn_ar", "mlp_add_dynq_attn_ar", "soft_token_attn_ar", "rms_mlp_add_attn_ar"):
             n_q_primary = max(0, n_reads - 3)
-            n_q_secondary = 0
-        elif mode in ("attn_add_mlp_ar", "attn_add_dynq_mlp_ar", "emb_add_dynq_bank"):
+            if mode == "rms_mlp_add_attn_ar":
+                # Applies whenever a_v is non-empty: s = 1..2L (count = 2L)
+                n_bal_gates = len(blocks)
+        elif mode in ("attn_add_mlp_ar", "attn_add_dynq_mlp_ar", "emb_add_dynq_bank", "rms_attn_add_mlp_ar"):
             n_q_primary = max(0, n_reads - 2)
-            n_q_secondary = 0
-        elif mode == "delta_ar":
+            if mode == "rms_attn_add_mlp_ar":
+                n_bal_gates = len(blocks)  # s = 1..2L where add_stream is non-None
+        elif mode in ("delta_ar", "rms_delta_ar"):
             n_q_primary = max(0, n_reads - 1)
-            n_q_secondary = 0
-        elif mode in ("dual_ar_split", "dual_ar_crossq"):
-            # primary = u_bank (s >= 2), secondary = a_bank (s >= 3)
-            n_q_primary = max(0, n_reads - 2)
-            n_q_secondary = max(0, n_reads - 3)
+            if mode == "rms_delta_ar":
+                n_bal_gates = len(blocks)  # s = 1..2L where s != r
+        elif mode in ("dual_ar_split", "dual_ar_crossq", "dual_ar_gated", "dual_ar_crossq_lr32", "dual_ar_rd_val"):
+            n_q_primary = max(0, n_reads - 2)   # u_bank (s >= 2)
+            n_q_secondary = max(0, n_reads - 3) # a_bank (s >= 3)
+            if mode == "dual_ar_gated":
+                n_bal_gates = len(blocks)       # s = 1..2L where a_v is non-empty
+            if mode == "dual_ar_rd_val":
+                # Value read runs at Attention layers l = 1..L-1 (s = 2, 4, ..., 2L-2):
+                #   u_bank has >= 2 slots for l >= 1 (count = L - 1)
+                #   a_bank has >= 2 slots for l >= 2 (count = L - 2)
+                n_q_val_a = max(0, self.n_layer - 1)
+                n_q_val_b = max(0, self.n_layer - 2)
+        elif mode == "attn_res_rd_val":
+            # Primary full AttnRes over all_bank (s >= 1, count = 2L);
+            # Value read at Attention layers l = 1..L-1 (s = 2, 4, ..., 2L-2; all_bank has >= 3 slots, count = L - 1)
+            n_q_primary = max(0, n_reads - 1)
+            n_q_val_a = max(0, self.n_layer - 1)
         else:
             raise ValueError(mode)
 
         self.pseudo_queries = nn.Parameter(torch.zeros(n_q_primary, model_dim))
         self.pseudo_queries_b = nn.Parameter(torch.zeros(n_q_secondary, model_dim)) if n_q_secondary > 0 else None
+        self.val_queries_a = nn.Parameter(torch.zeros(n_q_val_a, model_dim)) if n_q_val_a > 0 else None
+        self.val_queries_b = nn.Parameter(torch.zeros(n_q_val_b, model_dim)) if n_q_val_b > 0 else None
 
-        # Dynamic cross-stream query projections P_s (zero-init -> uniform softmax at step 0).
+        # Dynamic cross-stream query projections P_s
+        self.query_projs = nn.ModuleList()
+        self.query_projs_down = nn.ModuleList()
+        self.query_projs_up = nn.ModuleList()
         if mode in ("mlp_add_dynq_attn_ar", "attn_add_dynq_mlp_ar", "emb_add_dynq_bank"):
             self.query_projs = nn.ModuleList([linear_cls(model_dim, model_dim, bias=False) for _ in range(n_q_primary)])
         elif mode == "dual_ar_crossq":
             self.query_projs = nn.ModuleList([linear_cls(model_dim, model_dim, bias=False) for _ in range(n_q_secondary)])
-        else:
-            self.query_projs = nn.ModuleList()
+        elif mode == "dual_ar_crossq_lr32":
+            rank = 32
+            self.query_projs_down = nn.ModuleList([linear_cls(model_dim, rank, bias=False) for _ in range(n_q_secondary)])
+            self.query_projs_up = nn.ModuleList([linear_cls(rank, model_dim, bias=False) for _ in range(n_q_secondary)])
 
-        # Soft lesser write from Attention into Token stream (tanh(gamma_l), init 0 -> exact mlp_add_attn_ar at init).
-        if mode == "soft_token_attn_ar":
-            self.attn_write_gates = nn.Parameter(torch.zeros(self.n_layer))
-        else:
-            self.attn_write_gates = None
+        # Learned per-layer / per-read scalar gates
+        self.attn_write_gates = nn.Parameter(torch.zeros(self.n_layer)) if mode == "soft_token_attn_ar" else None
+        self.balance_gates = nn.Parameter(torch.zeros(n_bal_gates)) if n_bal_gates > 0 else None
 
     @torch.no_grad()
     def init_weights(self):
         torch.nn.init.zeros_(self.pseudo_queries)
         if self.pseudo_queries_b is not None:
             torch.nn.init.zeros_(self.pseudo_queries_b)
+        if self.val_queries_a is not None:
+            torch.nn.init.zeros_(self.val_queries_a)
+        if self.val_queries_b is not None:
+            torch.nn.init.zeros_(self.val_queries_b)
         for proj in self.query_projs:
             torch.nn.init.zeros_(proj.weight)
+        if len(self.query_projs_down) > 0:
+            s = (3.0 ** 0.5) * (self.model_dim ** -0.5)
+            for p_dn, p_up in zip(self.query_projs_down, self.query_projs_up):
+                torch.nn.init.uniform_(p_dn.weight, -s, s)
+                torch.nn.init.zeros_(p_up.weight)
         if self.attn_write_gates is not None:
             torch.nn.init.zeros_(self.attn_write_gates)
+        if self.balance_gates is not None:
+            torch.nn.init.zeros_(self.balance_gates)
 
     def attn_res_params(self) -> list[nn.Parameter]:
         ps = [self.pseudo_queries]
         if self.pseudo_queries_b is not None:
             ps.append(self.pseudo_queries_b)
+        if self.val_queries_a is not None:
+            ps.append(self.val_queries_a)
+        if self.val_queries_b is not None:
+            ps.append(self.val_queries_b)
         return ps
 
     def gate_params(self) -> list[nn.Parameter]:
-        return [self.attn_write_gates] if self.attn_write_gates is not None else []
+        ps = []
+        if self.attn_write_gates is not None:
+            ps.append(self.attn_write_gates)
+        if self.balance_gates is not None:
+            ps.append(self.balance_gates)
+        return ps
 
     def non_matrix_params(self) -> list[nn.Parameter]:
         return self.attn_res_params() + self.gate_params()
+
+    def _bal(self, idx: int, dtype: torch.dtype) -> torch.Tensor:
+        return torch.exp(self.balance_gates[idx].float().clamp(-4.0, 4.0)).to(dtype)
 
     def _read(self, mode: str, s: int, e: torch.Tensor, add_stream: torch.Tensor | None,
               u_v: list[torch.Tensor], u_k: list[torch.Tensor],
               a_v: list[torch.Tensor], a_k: list[torch.Tensor],
               o_v: list[torch.Tensor], o_k: list[torch.Tensor]) -> torch.Tensor:
         if mode in ("mlp_add_attn_ar", "soft_token_attn_ar"):
-            # add_stream = t = e + sum u^m (+ soft sum a^m); bank = a_v
             if not a_v:
                 h = add_stream
             elif len(a_v) == 1:
@@ -161,11 +224,23 @@ class TwoStreamBackbone(nn.Module):
                 h = add_stream + _ar_read_static(a_v, a_k, self.pseudo_queries[s - 3])
             return _rms_norm(h)
 
+        if mode == "rms_mlp_add_attn_ar":
+            t_hat = _rms_norm(add_stream)
+            if not a_v:
+                return t_hat
+            r_a = a_v[0] if len(a_v) == 1 else _ar_read_static(a_v, a_k, self.pseudo_queries[s - 3])
+            return _rms_norm(t_hat + self._bal(s - 1, t_hat.dtype) * r_a)
+
         if mode == "attn_add_mlp_ar":
-            # add_stream = c = sum a^m (None before Attn_0); bank = u_v = [e, u^0, ...]
             r_u = u_v[0] if len(u_v) == 1 else _ar_read_static(u_v, u_k, self.pseudo_queries[s - 2])
             h = r_u if add_stream is None else add_stream + r_u
             return _rms_norm(h)
+
+        if mode == "rms_attn_add_mlp_ar":
+            r_u = u_v[0] if len(u_v) == 1 else _ar_read_static(u_v, u_k, self.pseudo_queries[s - 2])
+            if add_stream is None:
+                return _rms_norm(r_u)
+            return _rms_norm(r_u + self._bal(s - 1, r_u.dtype) * _soft_unit_norm(add_stream))
 
         if mode == "mlp_add_dynq_attn_ar":
             if not a_v:
@@ -195,17 +270,26 @@ class TwoStreamBackbone(nn.Module):
                 h = e + o_v[0]
             else:
                 qi = s - 2
-                # e is already normed (or norm(e) after smear)
                 q = self.pseudo_queries[qi].float() + self.query_projs[qi](_rms_norm(e)).float() * self.inv_sqrt_d
                 h = e + _ar_read_dyn(o_v, o_k, q)
             return _rms_norm(h)
 
         if mode == "delta_ar":
-            # add_stream = e + sum o^m; o_v = [e, o^0, ...]
             r = o_v[0] if len(o_v) == 1 else _ar_read_static(o_v, o_k, self.pseudo_queries[s - 1])
             return _rms_norm(add_stream + r)
 
-        if mode == "dual_ar_split":
+        if mode == "rms_delta_ar":
+            s_hat = _rms_norm(add_stream)
+            if len(o_v) == 1:
+                return s_hat
+            r = _ar_read_static(o_v, o_k, self.pseudo_queries[s - 1])
+            return _rms_norm(s_hat + self._bal(s - 1, s_hat.dtype) * r)
+
+        if mode == "attn_res_rd_val":
+            r = o_v[0] if len(o_v) == 1 else _ar_read_static(o_v, o_k, self.pseudo_queries[s - 1])
+            return _rms_norm(r)
+
+        if mode in ("dual_ar_split", "dual_ar_rd_val"):
             r_u = u_v[0] if len(u_v) == 1 else _ar_read_static(u_v, u_k, self.pseudo_queries[s - 2])
             if not a_v:
                 h = r_u
@@ -214,6 +298,13 @@ class TwoStreamBackbone(nn.Module):
             else:
                 h = r_u + _ar_read_static(a_v, a_k, self.pseudo_queries_b[s - 3])
             return _rms_norm(h)
+
+        if mode == "dual_ar_gated":
+            r_u = u_v[0] if len(u_v) == 1 else _ar_read_static(u_v, u_k, self.pseudo_queries[s - 2])
+            if not a_v:
+                return _rms_norm(r_u)
+            r_a = a_v[0] if len(a_v) == 1 else _ar_read_static(a_v, a_k, self.pseudo_queries_b[s - 3])
+            return _rms_norm(r_u + self._bal(s - 1, r_u.dtype) * r_a)
 
         if mode == "dual_ar_crossq":
             r_u = u_v[0] if len(u_v) == 1 else _ar_read_static(u_v, u_k, self.pseudo_queries[s - 2])
@@ -227,7 +318,34 @@ class TwoStreamBackbone(nn.Module):
                 h = r_u + _ar_read_dyn(a_v, a_k, q)
             return _rms_norm(h)
 
+        if mode == "dual_ar_crossq_lr32":
+            r_u = u_v[0] if len(u_v) == 1 else _ar_read_static(u_v, u_k, self.pseudo_queries[s - 2])
+            if not a_v:
+                h = r_u
+            elif len(a_v) == 1:
+                h = r_u + a_v[0]
+            else:
+                qi = s - 3
+                dq = self.query_projs_up[qi](self.query_projs_down[qi](_rms_norm(r_u)))
+                q = self.pseudo_queries_b[qi].float() + dq.float() * self.inv_sqrt_d
+                h = r_u + _ar_read_dyn(a_v, a_k, q)
+            return _rms_norm(h)
+
         raise ValueError(mode)
+
+    def _read_val(self, mode: str, layer_idx: int,
+                  u_v: list[torch.Tensor], u_k: list[torch.Tensor],
+                  a_v: list[torch.Tensor], a_k: list[torch.Tensor],
+                  o_v: list[torch.Tensor], o_k: list[torch.Tensor]) -> torch.Tensor | None:
+        if layer_idx == 0:
+            return None  # only 1 slot (e) at layer 0 -> identical to h
+        if mode == "attn_res_rd_val":
+            return _rms_norm(_ar_read_static(o_v, o_k, self.val_queries_a[layer_idx - 1]))
+        if mode == "dual_ar_rd_val":
+            r_u = _ar_read_static(u_v, u_k, self.val_queries_a[layer_idx - 1])
+            r_a = a_v[0] if len(a_v) == 1 else _ar_read_static(a_v, a_k, self.val_queries_b[layer_idx - 2])
+            return _rms_norm(r_u + r_a)
+        return None
 
     def forward(self, x: torch.Tensor, *args, **kwargs) -> torch.Tensor:
         mode = self.mode
@@ -240,21 +358,28 @@ class TwoStreamBackbone(nn.Module):
         o_v: list[torch.Tensor] = []
         o_k: list[torch.Tensor] = []
 
-        if mode in ("mlp_add_attn_ar", "mlp_add_dynq_attn_ar", "soft_token_attn_ar", "delta_ar"):
+        if mode in ("mlp_add_attn_ar", "mlp_add_dynq_attn_ar", "soft_token_attn_ar", "rms_mlp_add_attn_ar", "delta_ar", "rms_delta_ar"):
             add_stream = e
-        if mode in ("attn_add_mlp_ar", "attn_add_dynq_mlp_ar", "dual_ar_split", "dual_ar_crossq"):
+        if mode in ("attn_add_mlp_ar", "attn_add_dynq_mlp_ar", "rms_attn_add_mlp_ar",
+                    "dual_ar_split", "dual_ar_crossq", "dual_ar_gated", "dual_ar_crossq_lr32", "dual_ar_rd_val"):
             u_v.append(e)
             u_k.append(_rms_norm(e))
-        if mode == "delta_ar":
+        if mode in ("delta_ar", "rms_delta_ar", "attn_res_rd_val"):
             o_v.append(e)
             o_k.append(_rms_norm(e))
 
+        is_rd_val = mode in ("attn_res_rd_val", "dual_ar_rd_val")
+
         for s, block in enumerate(self.blocks):
             h = self._read(mode, s, e, add_stream, u_v, u_k, a_v, a_k, o_v, o_k)
-            y = block(h, *args, **kwargs)
             is_attn = (s % 2 == 0)
+            if is_attn and is_rd_val:
+                h_v = self._read_val(mode, s // 2, u_v, u_k, a_v, a_k, o_v, o_k)
+                y = block(h, *args, x_v=h_v, **kwargs)
+            else:
+                y = block(h, *args, **kwargs)
 
-            if mode in ("mlp_add_attn_ar", "mlp_add_dynq_attn_ar"):
+            if mode in ("mlp_add_attn_ar", "mlp_add_dynq_attn_ar", "rms_mlp_add_attn_ar"):
                 if is_attn:
                     a_v.append(y)
                     a_k.append(_rms_norm(y))
@@ -268,20 +393,20 @@ class TwoStreamBackbone(nn.Module):
                     add_stream = add_stream + g * y
                 else:
                     add_stream = add_stream + y
-            elif mode in ("attn_add_mlp_ar", "attn_add_dynq_mlp_ar"):
+            elif mode in ("attn_add_mlp_ar", "attn_add_dynq_mlp_ar", "rms_attn_add_mlp_ar"):
                 if is_attn:
                     add_stream = y if add_stream is None else add_stream + y
                 else:
                     u_v.append(y)
                     u_k.append(_rms_norm(y))
-            elif mode == "emb_add_dynq_bank":
+            elif mode in ("emb_add_dynq_bank", "attn_res_rd_val"):
                 o_v.append(y)
                 o_k.append(_rms_norm(y))
-            elif mode == "delta_ar":
+            elif mode in ("delta_ar", "rms_delta_ar"):
                 add_stream = add_stream + y
                 o_v.append(y)
                 o_k.append(_rms_norm(y))
-            elif mode in ("dual_ar_split", "dual_ar_crossq"):
+            elif mode in ("dual_ar_split", "dual_ar_crossq", "dual_ar_gated", "dual_ar_crossq_lr32", "dual_ar_rd_val"):
                 if is_attn:
                     a_v.append(y)
                     a_k.append(_rms_norm(y))

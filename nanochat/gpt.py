@@ -106,14 +106,14 @@ class CausalSelfAttention(nn.Module):
         self.ve_gate_channels = 12
         self.ve_gate = Linear(self.ve_gate_channels, self.n_kv_head, bias=False) if config.value_embeds and has_ve(layer_idx, config.n_layer) else None
 
-    def forward(self, x, ve, cos_sin, window_size, kv_cache):
+    def forward(self, x, ve, cos_sin, window_size, kv_cache, x_v=None):
         B, T, C = x.size()
 
         # Project the input to get queries, keys, and values
         # Shape: (B, T, H, D) - FA3's native layout, no transpose needed!
         q = self.c_q(x).view(B, T, self.n_head, self.head_dim)
         k = self.c_k(x).view(B, T, self.n_kv_head, self.head_dim)
-        v = self.c_v(x).view(B, T, self.n_kv_head, self.head_dim)
+        v = self.c_v(x if x_v is None else x_v).view(B, T, self.n_kv_head, self.head_dim)
 
         # Value residual (ResFormer): mix in value embedding with input-dependent gate per head
         if ve is not None:
@@ -216,8 +216,8 @@ class AttnResAttention(CausalSelfAttention):
         super().__init__(config, layer_idx)
         self.window_size = window_size
 
-    def forward(self, x, ves, cos_sin, kv_cache):
-        return super().forward(x, ves.get(self.layer_idx), cos_sin, self.window_size, kv_cache)
+    def forward(self, x, ves, cos_sin, kv_cache, x_v=None):
+        return super().forward(x, ves.get(self.layer_idx), cos_sin, self.window_size, kv_cache, x_v=x_v)
 
 
 class AttnResMLP(MLP):
