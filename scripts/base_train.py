@@ -766,9 +766,14 @@ while True:
             if is_ddp_initialized():
                 dist.all_reduce(acc)
             mean_passes = (acc[0] / acc[1]).item()
-            lam = orig_model.loop_trunk.halt_lambda
-            # Signed equality dual ascent: enforces E[passes] == target_passes without collapse
-            lam.add_(args.loop_dual_lr * (mean_passes - args.loop_target_passes)).clamp_(-2.0, 2.0)
+            err = mean_passes - args.loop_target_passes
+            # Critically-damped PI equality controller: eliminates pure-integral limit-cycle oscillation
+            if not hasattr(orig_model.loop_trunk, "_lam_int"):
+                object.__setattr__(orig_model.loop_trunk, "_lam_int", 0.0)
+            lam_int = max(-2.0, min(2.0, orig_model.loop_trunk._lam_int + 0.25 * args.loop_dual_lr * err))
+            object.__setattr__(orig_model.loop_trunk, "_lam_int", lam_int)
+            lam_eff = max(-2.0, min(2.0, lam_int + 0.5 * err))
+            orig_model.loop_trunk.halt_lambda.fill_(lam_eff)
             # Keep bias inside active STE range [-4, 4] so dual pressure always steers immediately
             orig_model.loop_trunk.halt_b.data.clamp_(-4.0, 4.0)
             frac = (acc[2:] / acc[1]).tolist()
@@ -776,7 +781,7 @@ while True:
             dg_val = dg.item() if dg is not None else 0.0
             rl_log = {
                 "loop/mean_passes": mean_passes,
-                "loop/pass_cost": lam.item(),
+                "loop/pass_cost": lam_eff,
                 "loop/direct_gain_nats": dg_val,
                 **{f"loop/pass_share/{p}": frac[p] for p in range(len(frac))},
             }
