@@ -23,6 +23,12 @@ Round 2 modes (zero / <0.4% FLOPs, scale-balanced & RD-AttnRes value-path):
   - rms_delta_ar         : RMSNorm-balanced Delta AttnRes: rms_norm(rms_norm(s) + exp(g_s) * r)
   - attn_res_rd_val      : RD-AttnRes — full AttnRes bank with a separate static depth-read for Attention W_V
   - dual_ar_rd_val       : dual_ar_split with a separate static depth-read for Attention W_V (over {e, u} + {a})
+
+Round 3 modes (zero extra FLOPs extensions of Round 2 winners):
+  - dual_ar_rd_val_gated : dual_ar_rd_val + learned per-read balance scalars on both context and value reads
+  - dual_ar_rd_qkv       : dual_ar_split with separate static dual-bank depth-reads for BOTH K and V (Q/K/V decoupled)
+  - attn_res_rd_qkv      : full AttnRes bank with separate static depth-reads for BOTH K and V (Q/K/V decoupled)
+  - dual_ar_mh_rd_val    : dual_ar_rd_val with channel-grouped (per-head) value depth-reads over {e, u} and {a}
 """
 
 import math
@@ -51,6 +57,11 @@ TWO_STREAM_MODES = (
     "rms_delta_ar",
     "attn_res_rd_val",
     "dual_ar_rd_val",
+    # Round 3
+    "dual_ar_rd_val_gated",
+    "dual_ar_rd_qkv",
+    "attn_res_rd_qkv",
+    "dual_ar_mh_rd_val",
 )
 
 
@@ -78,6 +89,22 @@ def _ar_read_static(bank_v: list[torch.Tensor], bank_k: list[torch.Tensor], w: t
     return out
 
 
+def _ar_read_static_mh(bank_v: list[torch.Tensor], bank_k: list[torch.Tensor], w: torch.Tensor, n_head: int) -> torch.Tensor:
+    """Channel-grouped (per-head) softmax depth-read of `bank_v` using pre-normed keys `bank_k` and static query `w` (C,)."""
+    n = len(bank_v)
+    if n == 1:
+        return bank_v[0]
+    B, T, C = bank_v[0].shape
+    hd = C // n_head
+    wf = w.float().view(n_head, hd)  # (H, hd)
+    scores = torch.stack([(k.view(B, T, n_head, hd).float() * wf).sum(dim=-1) for k in bank_k], dim=0)  # (K, B, T, H)
+    alpha = F.softmax(scores, dim=0).to(bank_v[0].dtype)  # (K, B, T, H)
+    out = alpha[0].unsqueeze(-1) * bank_v[0].view(B, T, n_head, hd)
+    for m in range(1, n):
+        out = out + alpha[m].unsqueeze(-1) * bank_v[m].view(B, T, n_head, hd)
+    return out.reshape(B, T, C)
+
+
 def _ar_read_dyn(bank_v: list[torch.Tensor], bank_k: list[torch.Tensor], q: torch.Tensor) -> torch.Tensor:
     """Softmax depth-read of `bank_v` using pre-normed keys `bank_k` and per-token query `q` (B, T, C) fp32."""
     n = len(bank_v)
@@ -94,12 +121,14 @@ def _ar_read_dyn(bank_v: list[torch.Tensor], bank_k: list[torch.Tensor], q: torc
 class TwoStreamBackbone(nn.Module):
     """Drop-in replacement for AttnResBackbone implementing asymmetric 2-stream residual modes."""
 
-    def __init__(self, blocks: nn.ModuleList, model_dim: int, mode: str, linear_cls):
+    def __init__(self, blocks: nn.ModuleList, model_dim: int, mode: str, linear_cls, n_head: int = 1):
         super().__init__()
         assert mode in TWO_STREAM_MODES, f"Unknown two_stream_mode: {mode}"
         assert len(blocks) % 2 == 0 and len(blocks) >= 2
+        assert model_dim % n_head == 0, f"model_dim ({model_dim}) must be divisible by n_head ({n_head})"
         self.blocks = blocks
         self.model_dim = model_dim
+        self.n_head = n_head
         self.n_layer = len(blocks) // 2
         self.mode = mode
         self.inv_sqrt_d = 1.0 / math.sqrt(model_dim)
@@ -108,9 +137,12 @@ class TwoStreamBackbone(nn.Module):
         # Exact counts of >=2-slot bank reads so ZERO parameters ever get dead gradients.
         n_q_primary = 0
         n_q_secondary = 0
+        n_q_key_a = 0
+        n_q_key_b = 0
         n_q_val_a = 0
         n_q_val_b = 0
         n_bal_gates = 0
+        n_val_bal_gates = 0
 
         if mode in ("mlp_add_attn_ar", "mlp_add_dynq_attn_ar", "soft_token_attn_ar", "rms_mlp_add_attn_ar"):
             n_q_primary = max(0, n_reads - 3)
@@ -125,27 +157,37 @@ class TwoStreamBackbone(nn.Module):
             n_q_primary = max(0, n_reads - 1)
             if mode == "rms_delta_ar":
                 n_bal_gates = len(blocks)  # s = 1..2L where s != r
-        elif mode in ("dual_ar_split", "dual_ar_crossq", "dual_ar_gated", "dual_ar_crossq_lr32", "dual_ar_rd_val"):
+        elif mode in ("dual_ar_split", "dual_ar_crossq", "dual_ar_gated", "dual_ar_crossq_lr32",
+                      "dual_ar_rd_val", "dual_ar_rd_val_gated", "dual_ar_rd_qkv", "dual_ar_mh_rd_val"):
             n_q_primary = max(0, n_reads - 2)   # u_bank (s >= 2)
             n_q_secondary = max(0, n_reads - 3) # a_bank (s >= 3)
-            if mode == "dual_ar_gated":
+            if mode in ("dual_ar_gated", "dual_ar_rd_val_gated"):
                 n_bal_gates = len(blocks)       # s = 1..2L where a_v is non-empty
-            if mode == "dual_ar_rd_val":
+            if mode in ("dual_ar_rd_val", "dual_ar_rd_val_gated", "dual_ar_rd_qkv", "dual_ar_mh_rd_val"):
                 # Value read runs at Attention layers l = 1..L-1 (s = 2, 4, ..., 2L-2):
                 #   u_bank has >= 2 slots for l >= 1 (count = L - 1)
                 #   a_bank has >= 2 slots for l >= 2 (count = L - 2)
                 n_q_val_a = max(0, self.n_layer - 1)
                 n_q_val_b = max(0, self.n_layer - 2)
-        elif mode == "attn_res_rd_val":
+            if mode == "dual_ar_rd_val_gated":
+                n_val_bal_gates = max(0, self.n_layer - 1)  # l = 1..L-1 where a_v is non-empty
+            if mode == "dual_ar_rd_qkv":
+                n_q_key_a = max(0, self.n_layer - 1)
+                n_q_key_b = max(0, self.n_layer - 2)
+        elif mode in ("attn_res_rd_val", "attn_res_rd_qkv"):
             # Primary full AttnRes over all_bank (s >= 1, count = 2L);
-            # Value read at Attention layers l = 1..L-1 (s = 2, 4, ..., 2L-2; all_bank has >= 3 slots, count = L - 1)
+            # Separate Value (and optionally Key) reads at Attention layers l = 1..L-1 (all_bank has >= 3 slots)
             n_q_primary = max(0, n_reads - 1)
             n_q_val_a = max(0, self.n_layer - 1)
+            if mode == "attn_res_rd_qkv":
+                n_q_key_a = max(0, self.n_layer - 1)
         else:
             raise ValueError(mode)
 
         self.pseudo_queries = nn.Parameter(torch.zeros(n_q_primary, model_dim))
         self.pseudo_queries_b = nn.Parameter(torch.zeros(n_q_secondary, model_dim)) if n_q_secondary > 0 else None
+        self.key_queries_a = nn.Parameter(torch.zeros(n_q_key_a, model_dim)) if n_q_key_a > 0 else None
+        self.key_queries_b = nn.Parameter(torch.zeros(n_q_key_b, model_dim)) if n_q_key_b > 0 else None
         self.val_queries_a = nn.Parameter(torch.zeros(n_q_val_a, model_dim)) if n_q_val_a > 0 else None
         self.val_queries_b = nn.Parameter(torch.zeros(n_q_val_b, model_dim)) if n_q_val_b > 0 else None
 
@@ -165,12 +207,17 @@ class TwoStreamBackbone(nn.Module):
         # Learned per-layer / per-read scalar gates
         self.attn_write_gates = nn.Parameter(torch.zeros(self.n_layer)) if mode == "soft_token_attn_ar" else None
         self.balance_gates = nn.Parameter(torch.zeros(n_bal_gates)) if n_bal_gates > 0 else None
+        self.val_balance_gates = nn.Parameter(torch.zeros(n_val_bal_gates)) if n_val_bal_gates > 0 else None
 
     @torch.no_grad()
     def init_weights(self):
         torch.nn.init.zeros_(self.pseudo_queries)
         if self.pseudo_queries_b is not None:
             torch.nn.init.zeros_(self.pseudo_queries_b)
+        if self.key_queries_a is not None:
+            torch.nn.init.zeros_(self.key_queries_a)
+        if self.key_queries_b is not None:
+            torch.nn.init.zeros_(self.key_queries_b)
         if self.val_queries_a is not None:
             torch.nn.init.zeros_(self.val_queries_a)
         if self.val_queries_b is not None:
@@ -186,11 +233,17 @@ class TwoStreamBackbone(nn.Module):
             torch.nn.init.zeros_(self.attn_write_gates)
         if self.balance_gates is not None:
             torch.nn.init.zeros_(self.balance_gates)
+        if self.val_balance_gates is not None:
+            torch.nn.init.zeros_(self.val_balance_gates)
 
     def attn_res_params(self) -> list[nn.Parameter]:
         ps = [self.pseudo_queries]
         if self.pseudo_queries_b is not None:
             ps.append(self.pseudo_queries_b)
+        if self.key_queries_a is not None:
+            ps.append(self.key_queries_a)
+        if self.key_queries_b is not None:
+            ps.append(self.key_queries_b)
         if self.val_queries_a is not None:
             ps.append(self.val_queries_a)
         if self.val_queries_b is not None:
@@ -203,6 +256,8 @@ class TwoStreamBackbone(nn.Module):
             ps.append(self.attn_write_gates)
         if self.balance_gates is not None:
             ps.append(self.balance_gates)
+        if self.val_balance_gates is not None:
+            ps.append(self.val_balance_gates)
         return ps
 
     def non_matrix_params(self) -> list[nn.Parameter]:
@@ -210,6 +265,9 @@ class TwoStreamBackbone(nn.Module):
 
     def _bal(self, idx: int, dtype: torch.dtype) -> torch.Tensor:
         return torch.exp(self.balance_gates[idx].float().clamp(-4.0, 4.0)).to(dtype)
+
+    def _val_bal(self, idx: int, dtype: torch.dtype) -> torch.Tensor:
+        return torch.exp(self.val_balance_gates[idx].float().clamp(-4.0, 4.0)).to(dtype)
 
     def _read(self, mode: str, s: int, e: torch.Tensor, add_stream: torch.Tensor | None,
               u_v: list[torch.Tensor], u_k: list[torch.Tensor],
@@ -285,11 +343,11 @@ class TwoStreamBackbone(nn.Module):
             r = _ar_read_static(o_v, o_k, self.pseudo_queries[s - 1])
             return _rms_norm(s_hat + self._bal(s - 1, s_hat.dtype) * r)
 
-        if mode == "attn_res_rd_val":
+        if mode in ("attn_res_rd_val", "attn_res_rd_qkv"):
             r = o_v[0] if len(o_v) == 1 else _ar_read_static(o_v, o_k, self.pseudo_queries[s - 1])
             return _rms_norm(r)
 
-        if mode in ("dual_ar_split", "dual_ar_rd_val"):
+        if mode in ("dual_ar_split", "dual_ar_rd_val", "dual_ar_rd_qkv", "dual_ar_mh_rd_val"):
             r_u = u_v[0] if len(u_v) == 1 else _ar_read_static(u_v, u_k, self.pseudo_queries[s - 2])
             if not a_v:
                 h = r_u
@@ -299,7 +357,7 @@ class TwoStreamBackbone(nn.Module):
                 h = r_u + _ar_read_static(a_v, a_k, self.pseudo_queries_b[s - 3])
             return _rms_norm(h)
 
-        if mode == "dual_ar_gated":
+        if mode in ("dual_ar_gated", "dual_ar_rd_val_gated"):
             r_u = u_v[0] if len(u_v) == 1 else _ar_read_static(u_v, u_k, self.pseudo_queries[s - 2])
             if not a_v:
                 return _rms_norm(r_u)
@@ -333,17 +391,39 @@ class TwoStreamBackbone(nn.Module):
 
         raise ValueError(mode)
 
+    def _read_key(self, mode: str, layer_idx: int,
+                  u_v: list[torch.Tensor], u_k: list[torch.Tensor],
+                  a_v: list[torch.Tensor], a_k: list[torch.Tensor],
+                  o_v: list[torch.Tensor], o_k: list[torch.Tensor]) -> torch.Tensor | None:
+        if layer_idx == 0:
+            return None  # only 1 slot (e) at layer 0 -> identical to h
+        if mode == "attn_res_rd_qkv":
+            return _rms_norm(_ar_read_static(o_v, o_k, self.key_queries_a[layer_idx - 1]))
+        if mode == "dual_ar_rd_qkv":
+            r_u = _ar_read_static(u_v, u_k, self.key_queries_a[layer_idx - 1])
+            r_a = a_v[0] if len(a_v) == 1 else _ar_read_static(a_v, a_k, self.key_queries_b[layer_idx - 2])
+            return _rms_norm(r_u + r_a)
+        return None
+
     def _read_val(self, mode: str, layer_idx: int,
                   u_v: list[torch.Tensor], u_k: list[torch.Tensor],
                   a_v: list[torch.Tensor], a_k: list[torch.Tensor],
                   o_v: list[torch.Tensor], o_k: list[torch.Tensor]) -> torch.Tensor | None:
         if layer_idx == 0:
             return None  # only 1 slot (e) at layer 0 -> identical to h
-        if mode == "attn_res_rd_val":
+        if mode in ("attn_res_rd_val", "attn_res_rd_qkv"):
             return _rms_norm(_ar_read_static(o_v, o_k, self.val_queries_a[layer_idx - 1]))
-        if mode == "dual_ar_rd_val":
+        if mode in ("dual_ar_rd_val", "dual_ar_rd_qkv"):
             r_u = _ar_read_static(u_v, u_k, self.val_queries_a[layer_idx - 1])
             r_a = a_v[0] if len(a_v) == 1 else _ar_read_static(a_v, a_k, self.val_queries_b[layer_idx - 2])
+            return _rms_norm(r_u + r_a)
+        if mode == "dual_ar_rd_val_gated":
+            r_u = _ar_read_static(u_v, u_k, self.val_queries_a[layer_idx - 1])
+            r_a = a_v[0] if len(a_v) == 1 else _ar_read_static(a_v, a_k, self.val_queries_b[layer_idx - 2])
+            return _rms_norm(r_u + self._val_bal(layer_idx - 1, r_u.dtype) * r_a)
+        if mode == "dual_ar_mh_rd_val":
+            r_u = _ar_read_static_mh(u_v, u_k, self.val_queries_a[layer_idx - 1], self.n_head)
+            r_a = a_v[0] if len(a_v) == 1 else _ar_read_static_mh(a_v, a_k, self.val_queries_b[layer_idx - 2], self.n_head)
             return _rms_norm(r_u + r_a)
         return None
 
@@ -361,21 +441,26 @@ class TwoStreamBackbone(nn.Module):
         if mode in ("mlp_add_attn_ar", "mlp_add_dynq_attn_ar", "soft_token_attn_ar", "rms_mlp_add_attn_ar", "delta_ar", "rms_delta_ar"):
             add_stream = e
         if mode in ("attn_add_mlp_ar", "attn_add_dynq_mlp_ar", "rms_attn_add_mlp_ar",
-                    "dual_ar_split", "dual_ar_crossq", "dual_ar_gated", "dual_ar_crossq_lr32", "dual_ar_rd_val"):
+                    "dual_ar_split", "dual_ar_crossq", "dual_ar_gated", "dual_ar_crossq_lr32",
+                    "dual_ar_rd_val", "dual_ar_rd_val_gated", "dual_ar_rd_qkv", "dual_ar_mh_rd_val"):
             u_v.append(e)
             u_k.append(_rms_norm(e))
-        if mode in ("delta_ar", "rms_delta_ar", "attn_res_rd_val"):
+        if mode in ("delta_ar", "rms_delta_ar", "attn_res_rd_val", "attn_res_rd_qkv"):
             o_v.append(e)
             o_k.append(_rms_norm(e))
 
-        is_rd_val = mode in ("attn_res_rd_val", "dual_ar_rd_val")
+        is_rd_val = mode in ("attn_res_rd_val", "dual_ar_rd_val", "dual_ar_rd_val_gated",
+                             "dual_ar_rd_qkv", "attn_res_rd_qkv", "dual_ar_mh_rd_val")
+        is_rd_key = mode in ("dual_ar_rd_qkv", "attn_res_rd_qkv")
 
         for s, block in enumerate(self.blocks):
             h = self._read(mode, s, e, add_stream, u_v, u_k, a_v, a_k, o_v, o_k)
             is_attn = (s % 2 == 0)
-            if is_attn and is_rd_val:
-                h_v = self._read_val(mode, s // 2, u_v, u_k, a_v, a_k, o_v, o_k)
-                y = block(h, *args, x_v=h_v, **kwargs)
+            if is_attn and (is_rd_val or is_rd_key):
+                layer_idx = s // 2
+                h_k = self._read_key(mode, layer_idx, u_v, u_k, a_v, a_k, o_v, o_k) if is_rd_key else None
+                h_v = self._read_val(mode, layer_idx, u_v, u_k, a_v, a_k, o_v, o_k) if is_rd_val else None
+                y = block(h, *args, x_k=h_k, x_v=h_v, **kwargs)
             else:
                 y = block(h, *args, **kwargs)
 
@@ -399,14 +484,15 @@ class TwoStreamBackbone(nn.Module):
                 else:
                     u_v.append(y)
                     u_k.append(_rms_norm(y))
-            elif mode in ("emb_add_dynq_bank", "attn_res_rd_val"):
+            elif mode in ("emb_add_dynq_bank", "attn_res_rd_val", "attn_res_rd_qkv"):
                 o_v.append(y)
                 o_k.append(_rms_norm(y))
             elif mode in ("delta_ar", "rms_delta_ar"):
                 add_stream = add_stream + y
                 o_v.append(y)
                 o_k.append(_rms_norm(y))
-            elif mode in ("dual_ar_split", "dual_ar_crossq", "dual_ar_gated", "dual_ar_crossq_lr32", "dual_ar_rd_val"):
+            elif mode in ("dual_ar_split", "dual_ar_crossq", "dual_ar_gated", "dual_ar_crossq_lr32",
+                          "dual_ar_rd_val", "dual_ar_rd_val_gated", "dual_ar_rd_qkv", "dual_ar_mh_rd_val"):
                 if is_attn:
                     a_v.append(y)
                     a_k.append(_rms_norm(y))
