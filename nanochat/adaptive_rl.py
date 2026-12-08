@@ -354,9 +354,9 @@ class AdaptiveDirectRLTrunk(nn.Module):
 
         def decide(h: torch.Tensor, stage: int):
             idx_s = stage if self.halt_w.size(0) > 1 else 0
-            # Scale dot product by 1/sqrt(C) so Adam steps on halt_w move logits smoothly O(lr), not O(C*lr);
-            # straight-through bound keeps p in [0.018, 0.982] without ever killing gradients at +/-4.
-            raw = (F.rms_norm(h.float(), (C,), eps=1e-6) * self.halt_w[idx_s].float()).sum(-1) * (C ** -0.5) + self.halt_b[idx_s].float()
+            # Detach h so noisy REINFORCE policy gradients train (halt_w, halt_b) ONLY and NEVER corrupt
+            # Prelude/Core representations or MoE routing (Core gets 100% pure full-backprop LM gradients).
+            raw = (F.rms_norm(h.detach().float(), (C,), eps=1e-6) * self.halt_w[idx_s].float()).sum(-1) * (C ** -0.5) + self.halt_b[idx_s].float()
             logit = raw + (raw.clamp(-4.0, 4.0) - raw).detach()
             more = torch.rand_like(logit) < torch.sigmoid(logit.detach())
             lp = torch.where(more, F.logsigmoid(logit), F.logsigmoid(-logit))
