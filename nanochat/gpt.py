@@ -62,6 +62,7 @@ class GPTConfig:
     loop_beta_init: float = 0.55    # initial pass-wise decay beta in (0, 1)
     loop_decay_type: str = "dynamic"  # dynamic | static | none
     loop_mh_logspace: bool = False  # optional log-spaced [0.30..0.96] head decay init for infiloop_mh ablation
+    loop_cross_mode: str = "standard"  # standard | split_cross | v_self_only (used when two_stream_mode + loop_mode)
 
 
 def norm(x):
@@ -245,7 +246,6 @@ class GPT(nn.Module):
             print0(f"Padding vocab_size from {config.vocab_size} to {padded_vocab_size} for efficiency")
         use_backbone = config.attn_res or bool(config.two_stream_mode)
         if config.two_stream_mode:
-            assert not config.loop_mode, "--two-stream-mode and --loop-mode are mutually exclusive"
             from nanochat.two_stream import TwoStreamBackbone
             blocks = nn.ModuleList([m for i in range(config.n_layer) for m in (AttnResAttention(config, i, self.window_sizes[i]), AttnResMLP(config))])
             h = TwoStreamBackbone(blocks, config.n_embd, config.two_stream_mode, Linear, n_head=config.n_head)
@@ -261,7 +261,7 @@ class GPT(nn.Module):
         })
         self.lm_head = Linear(config.n_embd, padded_vocab_size, bias=False)
         if config.loop_mode:
-            assert config.attn_res, "--loop-mode requires --attn-res"
+            assert use_backbone, "--loop-mode requires --attn-res or --two-stream-mode"
             from nanochat.loop_trunk import LoopedAttnResTrunk
             self.loop_trunk = LoopedAttnResTrunk(config)
         else:
@@ -336,8 +336,6 @@ class GPT(nn.Module):
             self.transformer.h.init_weights()
         elif self.config.attn_res:
             torch.nn.init.zeros_(self.transformer.h.pseudo_queries) # uniform mixtures at the start
-            if self.loop_trunk is not None:
-                self.loop_trunk.init_weights()
         else:
             # Per-layer resid init: stronger residual at early layers, weaker at deep layers
             for i in range(n_layer):
@@ -346,6 +344,8 @@ class GPT(nn.Module):
             for i in range(n_layer):
                 self.x0_lambdas.data[i] = 0.20 - (0.15 * i / max(n_layer - 1, 1))
             torch.nn.init.constant_(self.backout_lambda, 0.2)
+        if self.loop_trunk is not None:
+            self.loop_trunk.init_weights()
 
         # Smear scalar and gate must be explicitly initialized
         torch.nn.init.zeros_(self.smear_lambda)
@@ -585,7 +585,10 @@ class GPT(nn.Module):
     def scalar_params(self):
         """The small parameters outside the matrices and embeddings."""
         if self.config.two_stream_mode:
-            return self.transformer.h.non_matrix_params() + [self.smear_gate.weight, self.smear_lambda]
+            ps = self.transformer.h.non_matrix_params() + [self.smear_gate.weight, self.smear_lambda]
+            if self.loop_trunk is not None:
+                ps += list(self.loop_trunk.parameters())
+            return ps
         if self.config.attn_res:
             ps = [self.transformer.h.pseudo_queries, self.smear_gate.weight, self.smear_lambda]
             if self.loop_trunk is not None:
@@ -601,7 +604,7 @@ class GPT(nn.Module):
         if self.config.two_stream_mode:
             non_mat_ids = {id(p) for p in self.transformer.h.non_matrix_params()}
             attn_res_params = self.transformer.h.attn_res_params()
-            loop_params = self.transformer.h.gate_params()
+            loop_params = self.transformer.h.gate_params() + (list(self.loop_trunk.parameters()) if self.loop_trunk is not None else [])
         elif self.config.attn_res:
             non_mat_ids = {id(self.transformer.h.pseudo_queries)}
             attn_res_params = [self.transformer.h.pseudo_queries]

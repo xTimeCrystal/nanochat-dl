@@ -70,6 +70,7 @@ parser.add_argument("--loop-eval-r", type=int, default=4, help="Default test-tim
 parser.add_argument("--loop-beta-init", type=float, default=0.55, help="Initial per-pass InfiLoop decay beta_0 in (0, 1)")
 parser.add_argument("--loop-decay-type", type=str, default="dynamic", choices=["dynamic", "static", "none"], help="InfiLoop decay gate type")
 parser.add_argument("--loop-mh-logspace", action="store_true", help="Log-spaced [0.30..0.96] per-head decay init for infiloop_mh ablation")
+parser.add_argument("--loop-cross-mode", type=str, default="standard", choices=["standard", "split_cross", "v_self_only"], help="Cross-pass bank routing for looped two-stream models")
 parser.add_argument("--loop-lr", type=float, default=0.02, help="AdamW learning rate for loop trunk parameters")
 parser.add_argument("--fix-wd-horizon", action="store_true", help="scale WD by actual total_tokens instead of 12*scaling_params when --target-flops or --num-iterations is given")
 parser.add_argument("--seed", type=int, default=42, help="Random seed for weight initialization")
@@ -186,7 +187,7 @@ def build_model_meta(depth, dense=False):
             loop_mode=args.loop_mode, loop_start=ls, loop_end=le,
             loop_deq_grad=args.loop_deq_grad, loop_eval_r=args.loop_eval_r,
             loop_beta_init=args.loop_beta_init, loop_decay_type=args.loop_decay_type,
-            loop_mh_logspace=args.loop_mh_logspace,
+            loop_mh_logspace=args.loop_mh_logspace, loop_cross_mode=args.loop_cross_mode,
         )
     config = GPTConfig(
         sequence_len=args.max_seq_len, vocab_size=vocab_size,
